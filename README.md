@@ -334,6 +334,7 @@ DevRoom/
 ├─ publish_release.py         # 🚀 Release Publisher launcher (python publish_release.py)
 ├─ run_publisher.bat          #    double-click launcher for the Release Publisher
 ├─ publisher/                 # 🚀 one-click release app (Qt UI, GitHub client, pipeline, settings)
+│  └─ run.bat                 #    launcher that finds Python + PySide6 and opens the publisher
 ├─ V0.0.1/                    # 📦 local snapshot of v0.0.1 (includes the publisher) — git-ignored
 ├─ CHANGELOG.md               # release notes → GitHub Release body → in-app “What's new”
 ├─ docs/                      # banner + real screenshots
