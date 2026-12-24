@@ -1,0 +1,1 @@
+"""Memory module: JSON-based persistent memory for global state and conversations."""

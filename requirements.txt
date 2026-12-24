@@ -1,0 +1,39 @@
+# DevRoom - Requirements
+# Python 3.10+ recommended
+
+# UI
+PySide6>=6.6.0
+QScintilla>=2.14.1
+pygments>=2.17.0
+
+# AI & Model
+requests>=2.31.0
+numpy>=1.26.0
+
+# Terminal & Execution
+pywinpty>=2.0.10; sys_platform == "win32"
+debugpy>=1.8.0
+
+# Agent Tools
+duckduckgo-search>=4.1.0
+beautifulsoup4>=4.12.0
+
+# Python Code Analysis
+jedi>=0.19.0
+rope>=1.11.0
+
+# Data & Validation
+pydantic>=2.5.0
+
+# Team Collaboration (CRDT document sync)
+pycrdt>=0.14.0
+
+# Hardware Detection
+psutil>=5.9.0
+GPUtil>=1.4.0
+
+# Testing
+pytest>=7.4.0
+
+# Packaging (build only)
+pyinstaller>=6.3.0

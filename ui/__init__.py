@@ -1,0 +1,1 @@
+"""UI module: main window, widgets, theme."""

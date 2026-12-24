@@ -1,0 +1,1 @@
+"""AI module: server management, client, hardware detection, optimization."""

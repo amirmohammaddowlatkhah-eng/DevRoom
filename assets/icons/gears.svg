@@ -1,0 +1,3 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="9" cy="9" r="2.6" fill="{accent}" fill-opacity=".2"/><path d="M9 3.5v2"/><path d="M9 12.5v2"/><path d="M3.5 9h2"/><path d="M12.5 9h2"/><path d="M5 5l1.5 1.5" stroke="{accent}"/><circle cx="16.5" cy="16.5" r="3.2" stroke="{accent}"/><path d="M16.5 11.5v1.8"/><path d="M16.5 19.7v1.8"/><path d="M11.5 16.5h1.8"/><path d="M19.7 16.5h1.8"/>
+</svg>

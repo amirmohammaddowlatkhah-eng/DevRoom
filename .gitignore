@@ -1,0 +1,48 @@
+# ── Build artifacts ──────────────────────────────────────────────
+/output/
+/build/
+/dist/
+*.spec.bak
+*.log
+
+# ── Bundled llama.cpp runtimes (downloaded by CI / build, not tracked) ──
+/resources/llama-cpu/
+/resources/llama-vulkan/
+/resources/llama-cuda/
+/resources/*.zip
+
+# ── Models & user data (never commit) ────────────────────────────
+*.gguf
+models/
+config.json
+*.db
+team_data/
+
+# ── Python ───────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ── Secrets / local env ──────────────────────────────────────────
+.env
+.env.*
+*.pem
+*.key
+secrets.json
+
+# ── IDE / OS ─────────────────────────────────────────────────────
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

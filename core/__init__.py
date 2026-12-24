@@ -1,0 +1,1 @@
+"""Core module: events, file operations, workspace, project."""

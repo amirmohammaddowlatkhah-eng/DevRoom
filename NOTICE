@@ -1,0 +1,81 @@
+DevRoom — NOTICE
+================
+MADE IN IRAN! · Created by SoloDev
+
+DevRoom is free and open-source software, forever.
+Copyright (c) DevRoom Contributors
+Licensed under the GNU General Public License, version 3 or later (GPL-3.0-or-later).
+The full license text is in the LICENSE file.
+
+Project home: https://github.com/amirmohammaddowlatkhah-eng/DevRoom
+
+
+1. WHAT YOU MAY DO
+------------------
+You may use DevRoom for any purpose (personal, educational or commercial),
+study its source code, share it with anyone, and publish modified versions —
+free of charge. You never have to pay to use DevRoom, and it will always
+remain free.
+
+DevRoom also downloads and installs its own updates automatically from the
+official GitHub Releases page above. Updates are free as well.
+
+
+2. WHAT YOU MAY NOT DO (Brand & Attribution Policy)
+---------------------------------------------------
+The DevRoom name, logo and the "Created by SoloDev" / "MADE IN IRAN!" notice
+identify this project and its users rely on them. To protect users from
+confusing or misusing the project, the following are NOT permitted:
+
+  * Rebranding: removing, hiding or replacing the "DevRoom" name, its logo,
+    the "MADE IN IRAN! · Created by SoloDev" notice, or this NOTICE anywhere
+    in the application, installer, About dialog, documentation or releases.
+  * Claiming authorship: presenting DevRoom, or a modified version of it, as
+    your own work or as a different product.
+  * Selling or paywalling: selling DevRoom, charging for access to it, or
+    putting a modified version behind a paywall or a closed-source license.
+  * Publishing modified versions that pretend to be the official DevRoom,
+    or redirecting the auto-updater to an unofficial release channel.
+
+Any redistribution of DevRoom or of a modified version must keep this NOTICE
+and the LICENSE file intact, must remain under GPL-3.0-or-later, and must
+clearly link back to the official repository:
+https://github.com/amirmohammaddowlatkhah-eng/DevRoom
+
+This policy is in addition to the GPL-3.0-or-later and is consistent with it
+(GPL-3.0 section 7 allows additional terms that protect the name and
+attribution of the original work). If you are unsure whether your use is
+allowed, open an issue on the repository and ask first.
+
+
+3. CONTRIBUTIONS
+----------------
+By submitting a contribution (pull request, patch or issue) you agree that it
+is licensed under GPL-3.0-or-later and becomes part of DevRoom under the
+policy above. Contributors are credited as "DevRoom Contributors".
+
+
+4. THIRD-PARTY COMPONENTS
+-------------------------
+DevRoom uses these open-source projects (with their own licenses):
+
+  * Qt for Python (PySide6)            — LGPL-3.0
+  * QScintilla                         — GPL-3.0
+  * llama.cpp (llama-server.exe)       — MIT
+  * Pygments                           — BSD-2-Clause
+  * requests                           — Apache-2.0
+  * NumPy                              — BSD-3-Clause
+  * pywinpty                           — MIT
+  * debugpy                            — MIT
+  * duckduckgo-search (ddgs)           — MIT
+  * beautifulsoup4                     — MIT
+  * Jedi / parso                       — MIT
+  * Rope                               — LGPL-3.0
+  * pydantic                           — MIT
+  * pycrdt                             — MIT
+  * psutil                             — BSD-3-Clause
+  * GPUtil                             — MIT
+  * PyInstaller (installer bootloader) — GPL-2.0 with bootloader exception
+
+See each upstream project for the exact license terms. Third-party
+components remain the property of their respective authors.

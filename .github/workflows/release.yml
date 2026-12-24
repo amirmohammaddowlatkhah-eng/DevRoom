@@ -1,0 +1,129 @@
+name: Release
+
+# Push a tag like v0.0.2 → builds the Windows installer, writes checksums.txt
+# and publishes a public GitHub Release that DevRoom's silent auto-updater
+# picks up automatically.  The release body is taken from CHANGELOG.md.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Pinned llama.cpp nightly used for the bundled CPU + Vulkan llama-server.exe.
+  # Bump this to refresh the inference engine for the next DevRoom release.
+  LLAMA_CPP_TAG: b13368
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  build-release:
+    name: Build & publish DevRoom release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $version = (python -c "from app.version import APP_VERSION; print(APP_VERSION)").Trim()
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tagVersion = "${{ github.ref_name }}".TrimStart("v")
+            if ($tagVersion -ne $version) {
+              Write-Error "Tag v$tagVersion does not match app/version.py ($version). Bump app/version.py first."
+              exit 1
+            }
+          }
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $tag = "v$version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $version (tag $tag)"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download llama.cpp runtimes (CPU + Vulkan)
+        shell: pwsh
+        run: |
+          $tag = "${{ env.LLAMA_CPP_TAG }}"
+          New-Item -ItemType Directory -Force -Path resources/llama-cpu, resources/llama-vulkan | Out-Null
+          $cpu = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-cpu-x64.zip"
+          $vulkan = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-vulkan-x64.zip"
+          curl.exe -fsSL -o llama-cpu.zip $cpu
+          curl.exe -fsSL -o llama-vulkan.zip $vulkan
+          Expand-Archive -Path llama-cpu.zip -DestinationPath resources/llama-cpu -Force
+          Expand-Archive -Path llama-vulkan.zip -DestinationPath resources/llama-vulkan -Force
+          Remove-Item llama-cpu.zip, llama-vulkan.zip
+          if (-not (Test-Path resources/llama-cpu/llama-server.exe)) { Write-Error "llama-server.exe (cpu) missing after extract"; exit 1 }
+          if (-not (Test-Path resources/llama-vulkan/llama-server.exe)) { Write-Error "llama-server.exe (vulkan) missing after extract"; exit 1 }
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build DevRoom.exe and installer
+        run: python build_devroom_exe.py
+
+      - name: Generate checksums.txt
+        shell: pwsh
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $setup = "output/DevRoom-Setup-$version.exe"
+          if (-not (Test-Path $setup)) { Write-Error "Installer not found: $setup"; exit 1 }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $setup).Hash.ToLower()
+          $name = Split-Path $setup -Leaf
+          "$hash  $name" | Out-File -Encoding ascii -NoNewline output/checksums.txt
+          Add-Content -Encoding ascii output/checksums.txt "`n"
+          Get-Content output/checksums.txt
+          $size = (Get-Item $setup).Length / 1MB
+          "Installer: $name ($([math]::Round($size, 1)) MB)"
+          "installer_size=$([math]::Round($size, 1))" >> $env:GITHUB_OUTPUT
+
+      - name: Extract release notes from CHANGELOG.md
+        run: python scripts/extract_release_notes.py ${{ steps.ver.outputs.version }} output/release-notes.md
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $setup = "output/DevRoom-Setup-$version.exe"
+          $notes = Get-Content output/release-notes.md -Raw
+          if (-not $notes.Trim()) { $notes = "DevRoom v$version" }
+          $notes = $notes.Trim() + "`n`n---`n**Download:** ``$setup`` (installer, per-user, silent auto-update built in)`n**Verify:** SHA-256 is in ``checksums.txt```n"
+          $notes | Out-File -Encoding utf8 output/release-notes.md
+          gh release create $tag $setup output/checksums.txt `
+            --title "DevRoom $tag" `
+            --notes-file output/release-notes.md `
+            --latest
+        # If the release already exists (re-run), fall back to uploading assets.
+        continue-on-error: false
+
+      - name: Summary
+        shell: pwsh
+        run: |
+          "### DevRoom ${{ steps.ver.outputs.tag }} released :rocket:" >> $env:GITHUB_STEP_SUMMARY
+          "" >> $env:GITHUB_STEP_SUMMARY
+          "Installer: ``DevRoom-Setup-${{ steps.ver.outputs.version }}.exe``" >> $env:GITHUB_STEP_SUMMARY
+          "Release page: https://github.com/${{ github.repository }}/releases/tag/${{ steps.ver.outputs.tag }}" >> $env:GITHUB_STEP_SUMMARY

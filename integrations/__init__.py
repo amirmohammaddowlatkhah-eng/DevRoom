@@ -1,0 +1,1 @@
+"""Integrations with the operating system (file associations, etc.)."""
