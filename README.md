@@ -30,6 +30,8 @@
 | ![DevRoom main window](docs/screenshots/main-ide.png) | ![Settings — Updates tab](docs/screenshots/settings-updates.png) |
 | **"What's new" after an update** | **About DevRoom** |
 | ![What's new dialog](docs/screenshots/whats-new.png) | ![About dialog](docs/screenshots/about.png) |
+| **Release Publisher — release page texts** | **Release Publisher — page settings** |
+| ![Release Publisher — Release Page tab](docs/screenshots/publisher-page.png) | ![Release Publisher — Page Settings tab](docs/screenshots/publisher-settings.png) |
 
 ---
 
@@ -225,6 +227,52 @@ python -m pytest tests -q
 
 Everything is automated by [`.github/workflows/release.yml`](.github/workflows/release.yml) — pushing a tag builds, verifies and publishes the release that every installed DevRoom will pick up automatically.
 
+### 🚀 One click: the Release Publisher
+
+The project ships with its own **Release Publisher** — a small PySide6 app ([`publish_release.py`](publish_release.py) + [`publisher/`](publisher/)). It is included in **every version snapshot** (`V0.0.1/`, `V0.0.2/`, …), so each archived version can publish the next release by itself.
+
+```powershell
+# from the project root — or from inside any V<version>/ snapshot folder
+python publish_release.py      # or double-click run_publisher.bat
+```
+
+| Release Page tab | Page Settings tab | GitHub Account tab | Snapshots tab |
+| :---: | :---: | :---: | :---: |
+| ![Release Page](docs/screenshots/publisher-page.png) | ![Page Settings](docs/screenshots/publisher-settings.png) | ![GitHub Account](docs/screenshots/publisher-account.png) | ![Snapshots](docs/screenshots/publisher-snapshots.png) |
+
+In the window you enter **all the texts and settings of the new release**:
+
+- **Release Page** — release **title**, **release notes** in Markdown (with a live preview, section buttons and *Load from CHANGELOG*), and the **footer** text under the notes (placeholders: `{version}`, `{tag}`, `{installer}`, `{checksums}`, `{owner}`, `{repo}`, `{repo_url}`, `{tagline}`).
+- **Page Settings** — new **version** and tag (`v0.0.2`, …), **repository** (`owner/repo`), **target branch**, **draft**, **pre-release**, **make latest**, **repository description / homepage / topics**, and the pipeline toggles: save the `V<version>/` **snapshot**, update repository metadata, wait for the GitHub Actions build, overwrite an existing tag & release.
+- **GitHub Account** — a personal access token (classic `repo` + `workflow` scopes, or fine-grained with Contents/Actions/Workflows/Administration write) with **Test connection**, or reuse your existing `gh auth login` session (`gh auth token`). The token is also read from `GITHUB_TOKEN` / `GH_TOKEN`. Settings are stored in `%APPDATA%\DevRoom\publisher.json` (the token only if you tick *Remember token*).
+- **Releases & Access** — the live release list of the repository (tag, title, status *Latest / Published / Pre-release / Draft*, publish date, assets with an “installer ✓” marker; double-click opens the release on GitHub) and a **one-click public-access switch** for the whole project:
+  - **⛔ Take everything offline** — makes the repository **private** in one request (source code, every release, installer downloads, changelog, issues and wiki are hidden from the public) and unpublishes GitHub Pages if it was on. Installed DevRoom copies simply stop seeing updates while offline (their check gets a 404 — no errors, no popups).
+  - **✅ Make everything public again** — restores exactly what was there: repository public again (or stays private if it already was private before) and GitHub Pages re-enabled from the saved configuration.
+  - The switch reads the live state from GitHub, remembers the saved state in `publisher.json`, and runs in the background with the log at the bottom of the window.
+- **Snapshots** — shows existing `V<version>/` folders and lets you save a snapshot of the current version at any time.
+
+| Releases & Access tab — release list + one-click offline/public switch |
+| :---: |
+| ![Releases & Access](docs/screenshots/publisher-access.png) |
+
+Pressing **Publish Release** runs the whole pipeline in one go:
+
+```text
+bump app/version.py (APP_VERSION + APP_VERSION_NUMERIC)
+  → insert the ## [x.y.z] - YYYY-MM-DD section into CHANGELOG.md
+  → copy the whole project into V<x.y.z>/ (includes the publisher; excludes .git, output, build, models, llama-* runtimes, …)
+  → git add -A · commit "Release vx.y.z" · push to origin/<branch> · tag vx.y.z
+  → wait for the Release workflow (build → checksums → GitHub Release)
+  → write the release page title, notes, footer and flags (draft / pre-release / latest)
+  → update the repository description, homepage and topics
+```
+
+The workflow log and progress are shown live at the bottom of the window; when it finishes you get the release URL, the Actions run URL and the snapshot path.
+
+> **Snapshots are local archives:** `/V[0-9]*/` is in [`.gitignore`](.gitignore), so `V0.0.1/`, `V0.0.2/`, … never get committed or pushed — they live only on your disk. A snapshot is a complete, runnable copy of the project at that version (it can itself build and publish the next version).
+
+### 🛠 Manual release (what the publisher automates)
+
 1. **Bump the version** in [`app/version.py`](app/version.py):
    ```python
    APP_VERSION = "0.0.2"
@@ -283,9 +331,13 @@ DevRoom/
 ├─ assets/ · resources/       # icons/themes, bundled llama.cpp runtimes (llama-* are git-ignored)
 ├─ installer/DevRoom.iss      # Inno Setup script (per-user, silent-updatable)
 ├─ build_devroom_exe.py       # one-command PyInstaller + installer build
+├─ publish_release.py         # 🚀 Release Publisher launcher (python publish_release.py)
+├─ run_publisher.bat          #    double-click launcher for the Release Publisher
+├─ publisher/                 # 🚀 one-click release app (Qt UI, GitHub client, pipeline, settings)
+├─ V0.0.1/                    # 📦 local snapshot of v0.0.1 (includes the publisher) — git-ignored
 ├─ CHANGELOG.md               # release notes → GitHub Release body → in-app “What's new”
 ├─ docs/                      # banner + real screenshots
-├─ tests/                     # updater unit tests (pytest)
+├─ tests/                     # updater + publisher unit tests (pytest)
 └─ .github/workflows/         # release.yml — tag → build → checksums → GitHub Release
 ```
 
@@ -381,6 +433,29 @@ Qt for Python (PySide6, LGPL-3.0) · [llama.cpp](https://github.com/ggml-org/lla
 هنگام هر بار باز شدن برنامه، DevRoom در پس‌زمینه **آخرین نسخهٔ منتشرشده در گیت‌هاب** را بررسی می‌کند؛ اگر نسخهٔ جدیدتری باشد، نصب‌کننده را دانلود و **با SHA-256 تأیید** می‌کند و وقتی برنامه را بستی، **کاملاً بی‌صدا** (بدون پنجره، بدون UAC) نصب و دوباره باز می‌شود. اولین بار که نسخهٔ جدید اجرا شد، پنجرهٔ **«تغییرات نسخه»** یک بار نمایش داده می‌شود. متن این تغییرات از توضیحات Release در گیت‌هاب (که از `CHANGELOG.md` ساخته می‌شود) خوانده می‌شود.
 
 برای خاموش‌کردن: **Settings → Updates**، یا اجرای برنامه با `--no-update-check`.
+
+**🚀 انتشار نسخهٔ جدید با Release Publisher (تک‌کلیک)**
+
+برنامه یک ابزار گرافیکی به نام **Release Publisher** دارد که داخل خود پروژه و **داخل همهٔ پوشه‌های نسخه‌ها** (`V0.0.1/`، `V0.0.2/`، …) قرار دارد:
+
+```powershell
+python publish_release.py      # یا دابل‌کلیک روی run_publisher.bat
+```
+
+در پنجرهٔ آن همهٔ متن‌ها و تنظیمات صفحهٔ انتشار نسخه را وارد می‌کنی: **عنوان Release**، **متن تغییرات (Release notes)** به Markdown با پیش‌نمایش زنده، **متن پایین صفحه (Footer)**، **شمارهٔ نسخه و تگ**، **مخزن و شاخه**، گزینه‌های **Draft / Pre-release / Latest**، **توضیحات، صفحهٔ اصلی و موضوعات (Topics) مخزن**، فعال/غیرفعال‌کردن **اسنپ‌شات `V<version>/`**، انتظار برای بیلد GitHub Actions و بازنویسی تگ موجود. توکن گیت‌هاب را در تب **GitHub Account** وارد می‌کنی (یا از `gh auth login` / متغیرهای محیطی استفاده می‌شود) و با دکمهٔ **Test connection** بررسی می‌کنی.
+
+**🔐 تب Releases & Access — دیدن نسخه‌ها و خاموش/روشن کردن دسترسی عمومی با یک کلیک**
+
+در تب **Releases & Access** فهرست کامل Releaseهای مخزن را می‌بینی (تگ، عنوان، وضعیت *Latest / Published / Pre-release / Draft*، تاریخ انتشار، تعداد فایل‌ها و نشان «installer ✓»؛ با دابل‌کلیک روی هر ردیف صفحهٔ آن Release در گیت‌هاب باز می‌شود). کنار آن یک کلید یک‌کلیکی برای کل پروژه هست:
+
+- **⛔ Take everything offline** — با یک درخواست، مخزن **Private** می‌شود (کد منبع، همهٔ Releaseها، دانلود نصب‌کننده، تغییرات، Issues و Wiki از دسترس عموم خارج می‌شوند) و اگر GitHub Pages فعال باشد غیرفعال می‌شود. نسخه‌های نصب‌شدهٔ DevRoom در این مدت فقط دیگر آپدیتی نمی‌بینند (بدون خطا و بدون پنجره).
+- **✅ Make everything public again** — دقیقاً همان حالت قبل برمی‌گردد: مخزن دوباره Public می‌شود (یا اگر از قبل Private بوده، Private می‌ماند) و GitHub Pages با تنظیمات ذخیره‌شده دوباره فعال می‌شود.
+
+وضعیت فعلی هر بار از خود گیت‌هاب خوانده می‌شود و آخرین حالت در `%APPDATA%/DevRoom/publisher.json` ذخیره می‌شود. (تصویر: `docs/screenshots/publisher-access.png`)
+
+با زدن دکمهٔ **Publish Release** به‌صورت خودکار: نسخه در `app/version.py` بالا می‌رود، بخش جدید به `CHANGELOG.md` اضافه می‌شود، از کل پروژه (همراه با خود Publisher) در پوشهٔ `V<نسخه>/` اسنپ‌شات گرفته می‌شود، کامیت و پوش و تگ زده می‌شود، منتظر بیلد Actions می‌ماند و در پایان عنوان، متن، Footer و تنظیمات صفحهٔ Release و مشخصات مخزن را روی گیت‌هاب می‌نویسد.
+
+> پوشه‌های `V0.0.1/`، `V0.0.2/`، … فقط روی کامپیوتر خودت هستند: `/V[0-9]*/` در `.gitignore` قرار دارد و هرگز به گیت‌هاب push نمی‌شوند.
 
 **📥 دانلود و نصب**
 

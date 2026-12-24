@@ -5,6 +5,9 @@
 *.spec.bak
 *.log
 
+# ── Release Publisher version snapshots (local archives, never pushed) ──
+/V[0-9]*/
+
 # ── Bundled llama.cpp runtimes (downloaded by CI / build, not tracked) ──
 /resources/llama-cpu/
 /resources/llama-vulkan/
