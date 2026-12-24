@@ -15,6 +15,14 @@ import re
 import sys
 from pathlib import Path
 
+# Windows consoles / CI runners may default to a legacy code page (cp1252, cp437).
+# Never let a log line crash the release build because of a non-ASCII character.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 ROOT = Path(__file__).resolve().parent.parent
 CHANGELOG = ROOT / "CHANGELOG.md"
 _HEADING = re.compile(r"^##\s+\[?v?([0-9][0-9A-Za-z.\-]*)\]?")
@@ -58,7 +66,7 @@ def main(argv: list[str]) -> int:
         out = Path(argv[2])
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(notes + "\n", encoding="utf-8")
-        print(f"Wrote release notes for v{version} → {out} ({len(notes)} chars)")
+        print(f"Wrote release notes for v{version} -> {out} ({len(notes)} chars)")
     else:
         print(notes)
     return 0

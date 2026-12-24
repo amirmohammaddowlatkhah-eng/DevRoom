@@ -21,6 +21,8 @@ env:
   # Bump this to refresh the inference engine for the next DevRoom release.
   LLAMA_CPP_TAG: b13368
   PYTHON_VERSION: "3.13"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
 
 jobs:
   build-release:
@@ -113,12 +115,18 @@ jobs:
           if (-not $notes.Trim()) { $notes = "DevRoom v$version" }
           $notes = $notes.Trim() + "`n`n---`n**Download:** ``$setup`` (installer, per-user, silent auto-update built in)`n**Verify:** SHA-256 is in ``checksums.txt```n"
           $notes | Out-File -Encoding utf8 output/release-notes.md
-          gh release create $tag $setup output/checksums.txt `
-            --title "DevRoom $tag" `
-            --notes-file output/release-notes.md `
-            --latest
-        # If the release already exists (re-run), fall back to uploading assets.
-        continue-on-error: false
+          gh release view $tag --repo ${{ github.repository }} *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # Re-run on an existing release: refresh notes + assets instead of failing.
+            gh release edit $tag --repo ${{ github.repository }} --notes-file output/release-notes.md --latest
+            gh release upload $tag $setup output/checksums.txt --repo ${{ github.repository }} --clobber
+          } else {
+            gh release create $tag $setup output/checksums.txt `
+              --repo ${{ github.repository }} `
+              --title "DevRoom $tag" `
+              --notes-file output/release-notes.md `
+              --latest
+          }
 
       - name: Summary
         shell: pwsh
