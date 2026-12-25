@@ -12,6 +12,12 @@ Release body, and the updater reads it from there).
 
 _Nothing yet — new features and fixes for the next release go here._
 
+## [0.0.2] - 2026-12-25
+
+### Fixed
+
+- **Running a Python file no longer opens DevRoom again**: in the packaged Windows build, **Run Current File** and `python <file>` in the integrated terminal (as well as the agent's `debug_run` tool) now launch a real Python interpreter instead of `DevRoom.exe`, which previously opened a second DevRoom window. DevRoom now finds Python through the `DEVROOM_PYTHON` environment variable, `PATH`, the Windows `py` launcher or common Python install folders, while ignoring the Microsoft Store `WindowsApps` stub.
+
 ## [0.0.1] - 2026-12-24
 
 First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · Created by SoloDev
@@ -30,5 +36,6 @@ First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · C
 - **Silent auto-update**: DevRoom checks GitHub Releases on startup, downloads the latest installer in the background, verifies its SHA-256 checksum and installs it silently when the app closes (per-user install, no UAC prompt). The release notes are shown once on the first launch of the new version.
 - **Open source**: licensed under GPL-3.0-or-later, free forever — no rebranding, no selling, no closed-source copies (see `NOTICE`).
 
-[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.1...HEAD
+[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.2...HEAD
+[0.0.2]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.2
 [0.0.1]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.1

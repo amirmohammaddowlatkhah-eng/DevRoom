@@ -8,10 +8,10 @@ from __future__ import annotations
 import ast
 import logging
 import subprocess
-import sys
 from pathlib import Path
 
 from agent.tools.registry import Tool, ToolRegistry
+from app.python_runtime import get_python_executable
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ def _tool_analyze_code(path: str) -> dict:
 def _tool_debug_run(path: str, timeout: int = 30) -> dict:
     try:
         result = subprocess.run(
-            [sys.executable, path],
+            [get_python_executable(), path],
             capture_output=True,
             text=True,
             timeout=timeout,

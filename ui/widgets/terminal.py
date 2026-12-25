@@ -7,7 +7,6 @@ from __future__ import annotations
 import logging
 import os
 import shlex
-import sys
 from pathlib import Path
 from typing import Optional
 
@@ -16,6 +15,7 @@ from PySide6.QtGui import QFont, QTextCursor
 from PySide6.QtWidgets import QLineEdit, QPlainTextEdit, QVBoxLayout, QWidget
 
 from app.constants import EventTopic
+from app.python_runtime import get_python_executable
 from core.events import get_bus
 from core.workspace import get_workspace
 
@@ -153,7 +153,7 @@ class TerminalWidget(QWidget):
             source="terminal",
         )
 
-        python_exe = sys.executable or "python"
+        python_exe = get_python_executable()
         self._kill_running()
         proc = QProcess(self)
         proc.setWorkingDirectory(str(script.parent))
