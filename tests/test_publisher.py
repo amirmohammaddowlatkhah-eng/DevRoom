@@ -426,6 +426,7 @@ def test_run_release_end_to_end_with_fakes(monkeypatch, tmp_path):
 
 def test_run_release_rejects_existing_tag_without_overwrite(monkeypatch, tmp_path):
     root = _project_for_release(tmp_path)
+    before = (root / "app" / "version.py").read_text(encoding="utf-8")
     state: dict = {}
     monkeypatch.setattr(ops, "run_cmd", _fake_git_factory(root, state))
     fake = _FakeClient("tok", "o", "r")
@@ -433,7 +434,7 @@ def test_run_release_rejects_existing_tag_without_overwrite(monkeypatch, tmp_pat
     req = ops.ReleaseRequest(root=root, version="0.0.2", title="T", notes="N", owner="o", repo="r", token="tok")
     with pytest.raises(ops.ReleaseError, match="already exists"):
         ops.run_release(req, client=fake, git_exe="git", wait=lambda s: None)
-    assert 'APP_VERSION = "0.0.1"' in (root / "app" / "version.py").read_text(encoding="utf-8")  # nothing modified
+    assert (root / "app" / "version.py").read_text(encoding="utf-8") == before  # nothing modified
 
 
 def test_run_release_validation_errors(monkeypatch, tmp_path):

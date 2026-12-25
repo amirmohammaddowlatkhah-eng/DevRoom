@@ -17,6 +17,7 @@ _Nothing yet — new features and fixes for the next release go here._
 ### Fixed
 
 - **Running a Python file no longer opens DevRoom again**: in the packaged Windows build, **Run Current File** and `python <file>` in the integrated terminal (as well as the agent's `debug_run` tool) now launch a real Python interpreter instead of `DevRoom.exe`, which previously opened a second DevRoom window. DevRoom now finds Python through the `DEVROOM_PYTHON` environment variable, `PATH`, the Windows `py` launcher or common Python install folders, while ignoring the Microsoft Store `WindowsApps` stub.
+- **Automatic update checks no longer get stuck on a stale GitHub cache**: DevRoom now fetches `/releases/latest` unconditionally instead of sending the previously saved ETag. GitHub could return `304 Not Modified` for an old ETag after a new release was published, which made the Updates tab keep saying the app was already on the latest version.
 
 ## [0.0.1] - 2026-12-24
 
