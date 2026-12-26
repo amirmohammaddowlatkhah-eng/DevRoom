@@ -6,7 +6,7 @@
 
 **A fully local, offline AI coding workspace for Python — with LAN team collaboration and silent auto-updates.**
 
-[![Release](https://img.shields.io/github/v/release/amirmohammaddowlatkhah-eng/DevRoom?style=for-the-badge&label=latest%20release&color=89b4fa)](https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/latest)
+[![Release](https://img.shields.io/github/v/release/amirmohammaddowlatkhah-eng/DevRoom?style=for-the-badge&label=latest%20release&color=89b4fa&cacheSeconds=300)](https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/amirmohammaddowlatkhah-eng/DevRoom/total?style=for-the-badge&color=cba6f7)](https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-a6e3a1?style=for-the-badge)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/amirmohammaddowlatkhah-eng/DevRoom?style=for-the-badge&color=f9e2af)](https://github.com/amirmohammaddowlatkhah-eng/DevRoom/stargazers)
@@ -88,7 +88,7 @@ It is more than a chat box in a sidebar — DevRoom is an **AI-native workspace*
 
 ## 📥 Download & Install
 
-> **Latest version:** [![Latest release](https://img.shields.io/github/v/release/amirmohammaddowlatkhah-eng/DevRoom?style=flat-square&label=latest&color=89b4fa)](https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/latest) — this badge and link always point to the latest published GitHub Release.
+> **Latest version:** [![Latest release](https://img.shields.io/github/v/release/amirmohammaddowlatkhah-eng/DevRoom?style=flat-square&label=latest&color=89b4fa&cacheSeconds=300)](https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/latest) — this badge and link always point to the latest published GitHub Release.
 
 1. Open the [**Releases**](https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/latest) page and download **`DevRoom-Setup-<version>.exe`** (and `checksums.txt` if you want to verify it).
 2. Run the installer. It installs **per-user** into `%LOCALAPPDATA%\Programs\DevRoom` — no administrator password needed.
