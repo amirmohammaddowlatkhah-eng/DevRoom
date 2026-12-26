@@ -1,15 +1,15 @@
 ; DevRoom — Windows installer script (Inno Setup 6/7)
-; Build with: ISCC.exe /DMyAppVersion=0.0.1 /DMyAppVersionNumeric=0.0.1.0 installer\DevRoom.iss
+; Build with: ISCC.exe /DMyAppVersion=X.Y.Z /DMyAppVersionNumeric=X.Y.Z.0 installer\DevRoom.iss
 ; or simply:  python build_devroom_exe.py   (passes the version from app/version.py)
 ;
 ; Installs PER-USER into %LOCALAPPDATA%\Programs\DevRoom so the in-app silent
 ; auto-updater can replace files without an administrator prompt (no UAC).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.1"
+  #define MyAppVersion "0.0.0"
 #endif
 #ifndef MyAppVersionNumeric
-  #define MyAppVersionNumeric "0.0.1.0"
+  #define MyAppVersionNumeric "0.0.0.0"
 #endif
 
 #define MyAppName "DevRoom"

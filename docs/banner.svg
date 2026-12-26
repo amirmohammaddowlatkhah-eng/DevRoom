@@ -58,7 +58,7 @@
   <!-- right chips -->
   <g font-family="'Segoe UI', Arial, Helvetica, sans-serif" font-size="17" font-weight="700">
     <rect x="1012" y="96" width="200" height="40" rx="20" fill="#a6e3a1" fill-opacity="0.12" stroke="#a6e3a1" stroke-opacity="0.5" stroke-width="1.5"/>
-    <text x="1112" y="122" text-anchor="middle" fill="#a6e3a1">v0.0.1 · GPL-3.0</text>
+    <text x="1112" y="122" text-anchor="middle" fill="#a6e3a1">GPL-3.0 · Free Forever</text>
 
     <rect x="1012" y="150" width="200" height="40" rx="20" fill="#cba6f7" fill-opacity="0.12" stroke="#cba6f7" stroke-opacity="0.5" stroke-width="1.5"/>
     <text x="1112" y="176" text-anchor="middle" fill="#cba6f7">Free &amp; Open Source</text>

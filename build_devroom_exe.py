@@ -6,8 +6,8 @@ Run from the repository root:
 The version comes from app/version.py (single source of truth).  Override it
 for one build with the DEVROOM_VERSION / DEVROOM_BUILD environment variables:
 
-    set DEVROOM_VERSION=0.0.2
-    set DEVROOM_BUILD=2
+    set DEVROOM_VERSION=0.0.3
+    set DEVROOM_BUILD=3
     python build_devroom_exe.py
 
 Outputs (all inside output/, which is git-ignored):
@@ -35,12 +35,12 @@ ICON_ICO = PROJECT_ROOT / "assets" / "icons" / "logo.ico"
 VERSION_FILE = BUILD_ROOT / "devroom_version_info.txt"
 INSTALLER_SCRIPT = PROJECT_ROOT / "installer" / "DevRoom.iss"
 
-# Fallbacks only — overwritten by _load_version_constants() from app/version.py.
-APP_VERSION = "0.0.1"
-APP_VERSION_NUMERIC = (0, 0, 1, 0)
+# Safe placeholders only — replaced by _load_version_constants() from app/version.py.
+APP_VERSION = "0.0.0"
+APP_VERSION_NUMERIC = (0, 0, 0, 0)
 APP_NAME = "DevRoom"
 APP_TITLE = "DevRoom — AI-Native Python IDE"
-INSTALLER_SETUP_NAME = "DevRoom-Setup-0.0.1.exe"
+INSTALLER_SETUP_NAME = "DevRoom-Setup-0.0.0.exe"
 COPYRIGHT = "Copyright (c) DevRoom Contributors - GPL-3.0-or-later"
 TAGLINE = "MADE IN IRAN! · Created by SoloDev"
 
