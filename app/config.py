@@ -281,6 +281,11 @@ DEFAULTS: dict[str, Any] = {
     "font_family": None,
     "font_size": None,
     "command_palette_recent": [],  # recently used command palette entries (keys)
+    # UI appearance (Settings → UI)
+    "ui_accent": "",               # "" = theme default, or blue/cyan/purple/pink/green/teal/amber/red
+    "ui_density": "comfortable",   # "compact" | "comfortable" | "spacious"
+    "ui_radius": 6,                # corner radius in px (0–16)
+    "ui_font_size": 13,            # global interface font size in px (11–18)
     # Touch Mode: larger touch-friendly UI + custom on-screen programming keyboard
     "touch_mode": False,
     # Top-level workspace shell ("ide" | "agent")
@@ -293,10 +298,32 @@ DEFAULTS: dict[str, Any] = {
     # Inline features
     "inline_suggestions": True,
     "inline_debug": True,
+    "inline_ghost_delay_ms": 650,
     # Backups
     "backups_enabled": True,
+    "backup_retention_days": 30,
+    "backup_max_total_mb": 500,
+    "backup_max_file_mb": 50,
     # Search
     "search_engine": "duckduckgo",
+    "web_search_max_results": 5,
+    "web_fetch_max_chars": 8000,
+    "web_request_timeout": 12,
+    # Editor
+    "editor_tab_size": 4,
+    "editor_word_wrap": False,
+    "editor_auto_indent": True,
+    "editor_auto_close_pairs": True,
+    "editor_trim_trailing_whitespace": False,
+    "editor_auto_save": False,
+    "editor_auto_save_interval": 30,
+    "editor_diagnostics": True,
+    # Terminal
+    "terminal_font_family": "Cascadia Code",
+    "terminal_font_size": 10,
+    "terminal_scrollback": 5000,
+    "terminal_shell": "",
+    "terminal_follow_workspace": True,
     # Behavior — the AI is fully autonomous: tools never ask for permission.
     "confirm_file_ops": False,
     "confirm_shell_commands": False,

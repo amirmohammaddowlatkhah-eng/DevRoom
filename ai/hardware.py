@@ -5,6 +5,8 @@ and recommends a backend.
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import os
@@ -256,7 +258,10 @@ class HardwareProfile:
         AMD / Intel GPUs use Vulkan; NVIDIA uses CUDA when the CUDA binary is
         installed and falls back to Vulkan otherwise.
         """
-        tuning = self.tuning_gpus or self.gpus
+        # Only GPUs that are actually usable for inference count. Integrated /
+        # very weak GPUs (e.g. Intel UHD) stay on CPU, so they must not make the
+        # recommended backend look like a GPU backend.
+        tuning = self.tuning_gpus
         if not tuning:
             return Backend.CPU
         vendors = {g.vendor for g in tuning}
@@ -531,19 +536,48 @@ def _detect_windows_wmic() -> list[GPUInfo]:
     except (FileNotFoundError, subprocess.SubprocessError, OSError):
         return []
 
+    # WMIC CSV columns are locale/version dependent: on Windows 11 the row is
+    # "Node,AdapterRAM,Name" (Node = computer name), so header names must drive
+    # the parse. The header itself is never a GPU row.
+    rows = [
+        row for row in csv.reader(io.StringIO(out))
+        if any(str(cell).strip() for cell in row)
+    ]
+    if not rows:
+        return []
+
+    header = [cell.strip().lower() for cell in rows[0]]
+    name_idx: Optional[int] = None
+    ram_idx: Optional[int] = None
+    if "name" in header and "adapterram" in header:
+        name_idx = header.index("name")
+        ram_idx = header.index("adapterram")
+        data_rows = rows[1:]
+    else:
+        # Header-less output fallback: legacy "Node,AdapterRAM,Name" layout.
+        data_rows = rows
+
     gpus: list[GPUInfo] = []
-    for line in out.strip().splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 3 or not parts[0]:
+    for parts in data_rows:
+        if not parts:
             continue
-        name = parts[-2]
-        vram_raw = parts[-1]
+        if name_idx is not None and ram_idx is not None:
+            if max(name_idx, ram_idx) >= len(parts):
+                continue
+            name = parts[name_idx].strip()
+            vram_raw = parts[ram_idx].strip()
+        else:
+            if len(parts) < 3:
+                continue
+            name = parts[-1].strip()
+            vram_raw = parts[-2].strip()
+        if not name or name.lower() in ("name", "adapterram", "node"):
+            continue
         try:
             vram_gb = float(vram_raw) / (1024 ** 3) if vram_raw else 0.0
-        except ValueError:
+        except (TypeError, ValueError):
             vram_gb = 0.0
-        if name:
-            gpus.append(GPUInfo(name=name, vendor=_classify_vendor(name), vram_gb=max(0.0, vram_gb)))
+        gpus.append(GPUInfo(name=name, vendor=_classify_vendor(name), vram_gb=max(0.0, vram_gb)))
     return gpus
 
 

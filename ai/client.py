@@ -105,6 +105,48 @@ class LlamaClient:
 
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url.rstrip("/")
+        self._context_size_cache = 0
+
+    # ── server properties ───────────────────────────────────────────────
+    def get_context_size(self, timeout: float = 2.0) -> int:
+        """Return the loaded model's real context size from llama-server /props.
+
+        Falls back to 0 when the endpoint is unavailable so callers can use
+        configured defaults.
+        """
+        if self._context_size_cache > 0:
+            return self._context_size_cache
+        try:
+            r = requests.get(f"{self.base_url}/props", timeout=timeout)
+            if r.status_code >= 400:
+                return 0
+            data = r.json()
+        except (requests.RequestException, ValueError):
+            return 0
+        if not isinstance(data, dict):
+            return 0
+
+        candidates: list = []
+        dgs = data.get("default_generation_settings")
+        if isinstance(dgs, dict):
+            candidates.extend([dgs.get("n_ctx"), dgs.get("context_size"), dgs.get("n_ctx_train")])
+        model_info = data.get("model_info")
+        if isinstance(model_info, dict):
+            candidates.extend([
+                model_info.get("n_ctx"),
+                model_info.get("context_length"),
+                model_info.get("n_ctx_train"),
+            ])
+        candidates.extend([data.get("n_ctx"), data.get("context_size"), data.get("context_length")])
+        for candidate in candidates:
+            try:
+                value = int(candidate or 0)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                self._context_size_cache = value
+                return value
+        return 0
 
     # ── models ───────────────────────────────────────────────────────────
     def list_models(self) -> list[dict]:

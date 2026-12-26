@@ -23,14 +23,14 @@ _LOCK = threading.RLock()
 #   "etag": "W/\"...\"",                     # last ETag from the GitHub API
 #   "last_check": 1766500000.0,              # unix time of last successful check
 #   "pending": {                             # a verified update ready to install
-#       "version": "0.0.2",
+#       "version": "0.0.3",
 #       "notes": "markdown release notes",
 #       "page_url": "https://github.com/...",
-#       "installer": "C:/.../updates/DevRoom-Setup-0.0.2.exe",
-#       "installer_name": "DevRoom-Setup-0.0.2.exe",
+#       "installer": "C:/.../updates/DevRoom-Setup-0.0.3.exe",
+#       "installer_name": "DevRoom-Setup-0.0.3.exe",
 #       "sha256": "...",
 #   } | None,
-#   "whats_new": {"version": "0.0.2", "notes": "...", "page_url": "..."} | None,
+#   "whats_new": {"version": "0.0.3", "notes": "...", "page_url": "..."} | None,
 # }
 _EMPTY: dict[str, Any] = {"etag": None, "last_check": 0.0, "pending": None, "whats_new": None}
 

@@ -15,10 +15,11 @@ import html
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QTabWidget,
     QTreeWidget,
@@ -38,6 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from ai.hardware import HardwareProfile, detect_hardware
+from ai.load_progress import get_load_tracker, snapshot_lines
 from ai.model_library import (
     ModelRecord,
     create_model_shortcut,
@@ -115,6 +118,13 @@ class ModelManagerPanel(QWidget):
         self._by_key: dict[str, ModelRecord] = {}
         self._loader: Optional[ModelLoadWorker] = None
         self._busy = False
+        self._load_seen_active = False
+        self._load_attempt_ids: set[int] = set()
+        self._load_started_at = 0.0
+        self._load_model_path = ""
+        self._load_progress_timer = QTimer(self)
+        self._load_progress_timer.setInterval(200)
+        self._load_progress_timer.timeout.connect(self._poll_load_progress)
         self._build_ui()
         self.refresh()
 
@@ -238,6 +248,28 @@ class ModelManagerPanel(QWidget):
             "padding: 8px; color: #cdd6f4;"
         )
         layout.addWidget(self.detail_label)
+
+        # Live model-load banner: real total size + GPU offload while loading.
+        self.load_progress = QProgressBar()
+        self.load_progress.setRange(0, 100)
+        self.load_progress.setValue(0)
+        self.load_progress.setTextVisible(False)
+        self.load_progress.setFixedHeight(8)
+        self.load_progress.setVisible(False)
+        layout.addWidget(self.load_progress)
+
+        self.load_status_label = QLabel("")
+        self.load_status_label.setWordWrap(True)
+        self.load_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.load_status_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.load_status_label.setStyleSheet(
+            "background-color: #1e1e2e; border: 1px solid #45475a; border-radius: 6px; "
+            "padding: 7px; color: #cdd6f4; font-size: 12px;"
+        )
+        self.load_status_label.setVisible(False)
+        layout.addWidget(self.load_status_label)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
@@ -470,9 +502,38 @@ class ModelManagerPanel(QWidget):
     def _on_selection_changed(self) -> None:
         rec = self.selected_record()
         self.detail_label.setText(self._detail_html(rec))
+        if not self._busy:
+            self.load_progress.setVisible(False)
+            self.load_status_label.setVisible(False)
         self.load_settings.set_model_info(rec.path if rec is not None else None,
                                           is_link=bool(rec and rec.is_link))
         self._update_buttons()
+
+    def _show_load_snapshot(self, snap) -> None:
+        lines = snapshot_lines(snap)
+        parts = [lines["size"], lines["gpu"], lines["cpu"], lines["phase"]]
+        if lines["note"]:
+            parts.append(lines["note"])
+        self.load_status_label.setText("\n".join(parts))
+        self.load_status_label.setVisible(True)
+        self.load_progress.setVisible(True)
+        self.load_progress.setRange(0, 100)
+        self.load_progress.setValue(max(0, min(100, int(snap.progress or 0))))
+
+    def _poll_load_progress(self) -> None:
+        if not self._busy:
+            return
+        snap = get_load_tracker().snapshot()
+        if snap.active:
+            self._load_seen_active = True
+            self._load_attempt_ids.add(snap.load_id)
+            self._show_load_snapshot(snap)
+        elif self._load_seen_active:
+            # The attempt finished (ready or failed); fallback attempts restart
+            # as active on the next poll while the worker is still running.
+            self._load_seen_active = False
+            self._show_load_snapshot(snap)
+            self.load_progress.setVisible(False)
 
     def _update_buttons(self) -> None:
         rec = self.selected_record()
@@ -706,6 +767,19 @@ class ModelManagerPanel(QWidget):
                 "(first load of a large model can take a while)</span>",
             )
         )
+        self._load_seen_active = False
+        self._load_attempt_ids.clear()
+        self._load_started_at = time.time()
+        self._load_model_path = str(rec.path)
+        self.load_status_label.setText(
+            "Preparing llama-server with the active load settings…\n"
+            "Total model size and GPU offload will appear as soon as the effective "
+            "settings are resolved."
+        )
+        self.load_status_label.setVisible(True)
+        self.load_progress.setRange(0, 0)
+        self.load_progress.setVisible(True)
+        self._load_progress_timer.start()
 
         worker = ModelLoadWorker(rec.path, self._hw, parent=self, params=params)
         worker.loaded.connect(self._on_load_success)
@@ -714,7 +788,21 @@ class ModelManagerPanel(QWidget):
         self._loader = worker
         worker.start()
 
+    def _current_attempt_snapshot(self):
+        snap = get_load_tracker().snapshot()
+        if snap.load_id in self._load_attempt_ids:
+            return snap
+        # Very fast loads or early failures can finish before the first poll.
+        if (
+            snap.model_path == self._load_model_path
+            and snap.finished_at
+            and snap.finished_at >= self._load_started_at
+        ):
+            return snap
+        return None
+
     def _on_worker_finished(self) -> None:
+        self._load_progress_timer.stop()
         self._loader = None
         if self._busy:
             self._set_busy(False)
@@ -753,11 +841,16 @@ class ModelManagerPanel(QWidget):
                 f"{fallback_note}. The AI assistant is now connected.</span>",
             )
         )
+        snap = self._current_attempt_snapshot()
+        if snap is not None:
+            self._show_load_snapshot(snap)
+            self.load_progress.setVisible(False)
         self.model_loaded.emit(str(path), port)
 
     def _on_load_failed(self, err: str) -> None:
         self._loader = None
         self._set_busy(False)
+        self._load_progress_timer.stop()
         rec = self.selected_record()
         self.detail_label.setText(
             self._detail_html(
@@ -765,6 +858,15 @@ class ModelManagerPanel(QWidget):
                 "<span style='color:#ed8796'>❌ Failed to load the model with the current settings.</span>",
             )
         )
+        snap = self._current_attempt_snapshot()
+        if snap is not None and (snap.error or snap.phase):
+            self._show_load_snapshot(snap)
+        else:
+            self.load_status_label.setText(
+                "❌ llama-server could not start.\n" + str(err).strip()[:1500]
+            )
+            self.load_status_label.setVisible(True)
+        self.load_progress.setVisible(False)
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Critical)
         box.setWindowTitle("Failed to load model")
@@ -779,6 +881,9 @@ class ModelManagerPanel(QWidget):
     def _on_unload(self) -> None:
         if self._busy:
             return
+        self._load_progress_timer.stop()
+        self.load_progress.setVisible(False)
+        self.load_status_label.setVisible(False)
         try:
             get_server().stop()
         except Exception as exc:  # noqa: BLE001

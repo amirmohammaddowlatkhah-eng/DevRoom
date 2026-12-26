@@ -64,7 +64,8 @@ from app.constants import (
 from core.events import Event, get_bus
 from core.file_ops import read_file, write_file
 from team.presence.tracker import MemberCursorState, get_presence_tracker
-from ui.theme_manager import active_touch_mode
+from ui.common.icons import register_refresher
+from ui.theme_manager import active_colors, active_touch_mode
 
 logger = logging.getLogger(__name__)
 
@@ -171,21 +172,23 @@ class PythonHighlighter(QSyntaxHighlighter):
         self._build_formats()
 
     def _build_formats(self) -> None:
-        colors = {
-            Token.Comment: "#6c738a",
-            Token.Keyword: "#c6a0f6",
-            Token.Name.Builtin: "#8aadf4",
-            Token.Name.Function: "#7dc4e4",
-            Token.Name.Class: "#eed49f",
-            Token.Name.Decorator: "#f5bde6",
-            Token.Name.Namespace: "#8aadf4",
-            Token.Name.Attribute: "#91d7e3",
-            Token.Literal.String: "#a6da95",
-            Token.Literal.Number: "#f5a97f",
-            Token.Operator: "#89dceb",
-            Token.Punctuation: "#cad3f5",
+        colors = active_colors()
+        token_colors = {
+            Token.Comment: colors["dim"],
+            Token.Keyword: colors["purple"],
+            Token.Name.Builtin: colors["accent"],
+            Token.Name.Function: colors["teal"],
+            Token.Name.Class: colors["warn"],
+            Token.Name.Decorator: colors["pink"],
+            Token.Name.Namespace: colors["accent"],
+            Token.Name.Attribute: colors["teal"],
+            Token.Literal.String: colors["success"],
+            Token.Literal.Number: colors["orange"],
+            Token.Operator: colors["teal"],
+            Token.Punctuation: colors["text"],
         }
-        for token, color in colors.items():
+        self._formats = {}
+        for token, color in token_colors.items():
             fmt = QTextCharFormat()
             fmt.setForeground(QColor(color))
             self._formats[token] = fmt
@@ -201,6 +204,11 @@ class PythonHighlighter(QSyntaxHighlighter):
         cmt_fmt = QTextCharFormat(self._formats[Token.Comment])
         cmt_fmt.setFontItalic(True)
         self._formats[Token.Comment] = cmt_fmt
+
+    def apply_theme(self) -> None:
+        """Rebuild syntax colours from the active UI theme and repaint."""
+        self._build_formats()
+        self.rehighlight()
 
     def highlightBlock(self, text: str) -> None:
         try:
@@ -236,36 +244,45 @@ class WordCompletionPopup(QFrame):
     completion_selected = Signal(str)
 
     _KIND_BADGES = {
-        "variable": ("v", "#8aadf4"),
-        "param": ("p", "#91d7e3"),
-        "function": ("f", "#c6a0f6"),
-        "class": ("C", "#eed49f"),
-        "module": ("m", "#a6da95"),
-        "keyword": ("k", "#f5a97f"),
-        "builtin": ("b", "#7dc4e4"),
+        "variable": "v",
+        "param": "p",
+        "function": "f",
+        "class": "C",
+        "module": "m",
+        "keyword": "k",
+        "builtin": "b",
     }
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setStyleSheet(
-            "WordCompletionPopup {"
-            "  background-color: #181926;"
-            "  border: 1px solid #363a4f;"
-            "  border-radius: 8px;"
-            "}"
-        )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(2)
 
         self.list_widget = QListWidget()
         self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.itemClicked.connect(self._on_item_clicked)
+        layout.addWidget(self.list_widget)
+
+        self.hint_lbl = QLabel("Tab/Enter: word · Alt+Tab: AI line · Esc: close")
+        layout.addWidget(self.hint_lbl)
+        self.apply_theme()
+
+    def apply_theme(self, colors: dict[str, str] | None = None) -> None:
+        colors = colors or active_colors()
+        self.setStyleSheet(
+            "WordCompletionPopup {"
+            f"  background-color: {colors['bg']};"
+            f"  border: 1px solid {colors['border']};"
+            "  border-radius: 8px;"
+            "}"
+        )
         self.list_widget.setStyleSheet(
             "QListWidget {"
             "  background-color: transparent;"
             "  border: none;"
-            "  color: #cad3f5;"
+            f"  color: {colors['text']};"
             "  font-family: 'Cascadia Code', 'Consolas', monospace;"
             "  font-size: 12px;"
             "  outline: none;"
@@ -275,23 +292,19 @@ class WordCompletionPopup(QFrame):
             "  border-radius: 5px;"
             "}"
             "QListWidget::item:selected {"
-            "  background-color: #363a4f;"
-            "  color: #ffffff;"
+            f"  background-color: {colors['button']};"
+            f"  color: {colors['selection_fg']};"
             "}"
         )
-        self.list_widget.itemClicked.connect(self._on_item_clicked)
-        layout.addWidget(self.list_widget)
-
-        self.hint_lbl = QLabel("Tab/Enter: word · Alt+Tab: AI line · Esc: close")
         self.hint_lbl.setStyleSheet(
-            "color: #6e738d; font-size: 10px; padding: 2px 6px; border-top: 1px solid #24273a;"
+            f"color: {colors['dim']}; font-size: 10px; padding: 2px 6px; "
+            f"border-top: 1px solid {colors['border_soft']};"
         )
-        layout.addWidget(self.hint_lbl)
 
     def set_items(self, items: list[tuple[str, str, str]]) -> None:
         self.list_widget.clear()
         for word, kind, detail in items[:30]:
-            badge, _color = self._KIND_BADGES.get(kind, ("•", "#cad3f5"))
+            badge = self._KIND_BADGES.get(kind, "•")
             label = f"[{badge}]  {word}"
             if detail:
                 label += f"    — {detail}"
@@ -444,6 +457,11 @@ def _analyze_python_diagnostics(source: str) -> list[DiagnosticItem]:
     return diagnostics
 
 
+def _refresh_editor_theme(editor: "EditorWidget") -> None:
+    """Theme-refresh callback (module level keeps the registry weak)."""
+    editor.apply_theme()
+
+
 class EditorWidget(QPlainTextEdit):
     """VS Code-grade Python code editor tab with live team presence rendering."""
 
@@ -509,6 +527,8 @@ class EditorWidget(QPlainTextEdit):
         self._on_debug_anim_done: Optional[Callable[[], None]] = None
 
         self._line_number_area = LineNumberArea(self)
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.timeout.connect(self._on_autosave_timeout)
         self._setup_editor()
         self.setMouseTracking(True)
 
@@ -534,31 +554,93 @@ class EditorWidget(QPlainTextEdit):
         self._mod_timer.setInterval(300)
         self._mod_timer.timeout.connect(self._emit_modified)
         self.textChanged.connect(self._on_text_changed)
+        self.apply_theme()
+        register_refresher(self, _refresh_editor_theme)
 
-    def _setup_editor(self) -> None:
+    def _editor_tab_size(self) -> int:
+        """Spaces-per-tab from Settings → Editor (clamped to 2..16)."""
+        try:
+            raw = get_config().get_int("editor_tab_size", EDITOR_TAB_SIZE)
+            return max(2, min(16, int(raw or EDITOR_TAB_SIZE)))
+        except Exception:  # noqa: BLE001
+            return EDITOR_TAB_SIZE
+
+    def _apply_appearance(self) -> None:
         cfg = get_config()
         font_family = cfg.get("font_family") or _pick_font_family()
-        font_size = cfg.get_int("font_size", EDITOR_FONT_SIZE)
-
-        font = QFont(font_family, font_size)
+        try:
+            font_size = int(cfg.get_int("font_size", EDITOR_FONT_SIZE) or EDITOR_FONT_SIZE)
+        except (TypeError, ValueError):
+            font_size = EDITOR_FONT_SIZE
+        font = QFont(str(font_family), max(6, min(72, font_size)))
         font.setFixedPitch(True)
         font.setStyleHint(QFont.StyleHint.Monospace)
         self.setFont(font)
 
-        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        wrap = cfg.get_bool("editor_word_wrap", False)
+        self.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.WidgetWidth
+            if wrap
+            else QPlainTextEdit.LineWrapMode.NoWrap
+        )
         self.setTabStopDistance(
-            self.fontMetrics().horizontalAdvance(" ") * EDITOR_TAB_SIZE
+            self.fontMetrics().horizontalAdvance(" ") * self._editor_tab_size()
         )
 
-        palette = self.palette()
-        palette.setColor(palette.ColorRole.Base, QColor("#1e2030"))
-        palette.setColor(palette.ColorRole.Text, QColor("#cad3f5"))
-        palette.setColor(palette.ColorRole.Highlight, QColor("#363a4f"))
-        palette.setColor(palette.ColorRole.HighlightedText, QColor("#f4dbd6"))
-        self.setPalette(palette)
+    def _configure_autosave(self) -> None:
+        cfg = get_config()
+        try:
+            interval = int(cfg.get_int("editor_auto_save_interval", 30) or 30)
+        except (TypeError, ValueError):
+            interval = 30
+        interval = max(5, min(3600, interval))
+        self._autosave_timer.setInterval(interval * 1000)
+        if cfg.get_bool("editor_auto_save", False):
+            if not self._autosave_timer.isActive():
+                self._autosave_timer.start()
+        else:
+            self._autosave_timer.stop()
 
+    def _on_autosave_timeout(self) -> None:
+        """Silently save existing, already-on-disk files when auto-save is enabled."""
+        if self._untitled or not self.is_modified or not self.file_path.exists():
+            return
+        if self.save():
+            self._emit_modified()
+
+    def apply_settings(self) -> None:
+        """Re-read editor settings from config and apply them to this open editor."""
+        self._apply_appearance()
+        self._configure_autosave()
+        self._update_line_number_area_width()
+        self._run_diagnostics()
+        self.apply_theme()
+
+    def _setup_editor(self) -> None:
+        self._apply_appearance()
+        self._configure_autosave()
         self.setCenterOnScroll(True)
         self.setCursorWidth(2)
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        """Re-colour editor chrome, syntax, popup and selections for the active theme."""
+        colors = active_colors()
+        palette = self.palette()
+        palette.setColor(palette.ColorRole.Base, QColor(colors["base"]))
+        palette.setColor(palette.ColorRole.Text, QColor(colors["text"]))
+        palette.setColor(palette.ColorRole.Highlight, QColor(colors["button"]))
+        palette.setColor(palette.ColorRole.HighlightedText, QColor(colors["selection_fg"]))
+        self.setPalette(palette)
+        try:
+            self._completer_popup.apply_theme(colors)
+        except Exception:  # noqa: BLE001
+            pass
+        if self._highlighter is not None:
+            self._highlighter.apply_theme()
+        self._refresh_extra_selections()
+        self._line_number_area.update()
+        self.viewport().update()
 
     @property
     def is_modified(self) -> bool:
@@ -697,6 +779,12 @@ class EditorWidget(QPlainTextEdit):
         return diagnostics
 
     def _run_diagnostics(self) -> None:
+        if not get_config().get_bool("editor_diagnostics", True):
+            self._diagnostics = []
+            self.diagnostics_changed.emit(0)
+            self._line_number_area.update()
+            self._refresh_extra_selections()
+            return
         if self.file_path.suffix.lower() not in {".py", ".pyw", ""}:
             self._diagnostics = []
             self.diagnostics_changed.emit(0)
@@ -967,9 +1055,10 @@ class EditorWidget(QPlainTextEdit):
         )
 
     def paint_line_number_area(self, event: QPaintEvent) -> None:
+        colors = active_colors()
         painter = QPainter(self._line_number_area)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(event.rect(), QColor("#181926"))
+        painter.fillRect(event.rect(), QColor(colors["bg"]))
 
         error_lines = {d.line - 1 for d in self._visible_diagnostics()}
         block = self.firstVisibleBlock()
@@ -983,23 +1072,23 @@ class EditorWidget(QPlainTextEdit):
             if block.isVisible() and bottom >= event.rect().top():
                 if block_number in self._bookmarks:
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor("#8aadf4"))
+                    painter.setBrush(QColor(colors["accent"]))
                     painter.drawRoundedRect(4, int(top + line_h * 0.22), 5, int(line_h * 0.56), 2, 2)
 
                 if block_number in error_lines:
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor("#ed8796"))
+                    painter.setBrush(QColor(colors["danger"]))
                     painter.drawEllipse(11, int(top + line_h * 0.35), 6, 6)
 
                 font = painter.font()
                 if block_number == self._scan_line:
-                    color = QColor("#a6da95")
+                    color = QColor(colors["success"])
                     font.setBold(True)
                 elif block_number == current_line:
-                    color = QColor("#cad3f5")
+                    color = QColor(colors["text"])
                     font.setBold(True)
                 else:
-                    color = QColor("#5b6078")
+                    color = QColor(colors["dim"])
                     font.setBold(False)
 
                 painter.setFont(font)
@@ -1021,12 +1110,14 @@ class EditorWidget(QPlainTextEdit):
     def paintEvent(self, event: QPaintEvent) -> None:
         super().paintEvent(event)
         painter = QPainter(self.viewport())
+        colors = active_colors()
 
         # 1. Subtle indentation guides
         space_w = self.fontMetrics().horizontalAdvance(" ")
-        tab_w = space_w * EDITOR_TAB_SIZE
+        tab_size = self._editor_tab_size()
+        tab_w = space_w * tab_size
         if tab_w > 0:
-            guide_pen = QPen(QColor("#2b2f44"))
+            guide_pen = QPen(QColor(colors["border_soft"]))
             guide_pen.setWidth(1)
             painter.setPen(guide_pen)
             block = self.firstVisibleBlock()
@@ -1037,7 +1128,7 @@ class EditorWidget(QPlainTextEdit):
                 if block.isVisible() and bottom >= event.rect().top():
                     txt = block.text()
                     leading = len(txt) - len(txt.lstrip(" "))
-                    for col in range(EDITOR_TAB_SIZE, leading + 1, EDITOR_TAB_SIZE):
+                    for col in range(tab_size, leading + 1, tab_size):
                         x = int(offset_x + col * space_w)
                         painter.drawLine(x, int(top), x, int(bottom))
                 block = block.next()
@@ -1066,7 +1157,7 @@ class EditorWidget(QPlainTextEdit):
                 if not self.viewport().rect().intersects(crect.adjusted(-4, -20, 120, 4)):
                     continue
 
-                member_color = QColor(rcur.color or "#8aadf4")
+                member_color = QColor(rcur.color or colors["accent"])
                 pen = QPen(member_color)
                 pen.setWidth(2)
                 painter.setPen(pen)
@@ -1079,7 +1170,7 @@ class EditorWidget(QPlainTextEdit):
                 badge_y = max(2, crect.top() - th)
                 badge_rect = QRect(crect.left(), badge_y, tw, th)
                 painter.fillRect(badge_rect, member_color)
-                painter.setPen(QColor("#11111b"))
+                painter.setPen(QColor(colors["bg"]))
                 painter.drawText(
                     badge_rect.adjusted(4, 0, -2, 0),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
@@ -1093,7 +1184,7 @@ class EditorWidget(QPlainTextEdit):
         font = QFont(self.font())
         font.setItalic(True)
         painter.setFont(font)
-        painter.setPen(QColor("#6e738d"))
+        painter.setPen(QColor(colors["dim"]))
 
         cursor_rect = self.cursorRect()
         lines = self._ghost_text.splitlines()
@@ -1124,12 +1215,13 @@ class EditorWidget(QPlainTextEdit):
 
     def _refresh_extra_selections(self) -> None:
         extra_selections: list[QTextEdit.ExtraSelection] = []
+        colors = active_colors()
 
         for b_num in self._bookmarks:
             block = self.document().findBlockByNumber(b_num)
             if block.isValid():
                 bm_sel = QTextEdit.ExtraSelection()
-                bm_sel.format.setBackground(QColor("#242b3d"))
+                bm_sel.format.setBackground(QColor(colors["bookmark_bg"]))
                 bm_sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
                 bm_sel.cursor = QTextCursor(block)
                 bm_sel.cursor.clearSelection()
@@ -1139,14 +1231,14 @@ class EditorWidget(QPlainTextEdit):
             block = self.document().findBlockByNumber(self._scan_line)
             if block.isValid():
                 scan_sel = QTextEdit.ExtraSelection()
-                scan_sel.format.setBackground(QColor("#283b36"))
+                scan_sel.format.setBackground(QColor(colors["scan_bg"]))
                 scan_sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
                 scan_sel.cursor = QTextCursor(block)
                 scan_sel.cursor.clearSelection()
                 extra_selections.append(scan_sel)
         elif not self.isReadOnly():
             selection = QTextEdit.ExtraSelection()
-            selection.format.setBackground(QColor("#292c3c"))
+            selection.format.setBackground(QColor(colors["line_highlight"]))
             selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
             selection.cursor = self.textCursor()
             selection.cursor.clearSelection()
@@ -1158,7 +1250,7 @@ class EditorWidget(QPlainTextEdit):
             if rcur.sel_end > rcur.sel_start and rcur.sel_start < doc_len:
                 s_start = min(rcur.sel_start, doc_len)
                 s_end = min(rcur.sel_end, doc_len)
-                tint = QColor(rcur.color or "#8aadf4")
+                tint = QColor(rcur.color or colors["accent"])
                 tint.setAlpha(60)
                 rsel = QTextEdit.ExtraSelection()
                 rsel.format.setBackground(tint)
@@ -1179,7 +1271,7 @@ class EditorWidget(QPlainTextEdit):
 
             err_sel = QTextEdit.ExtraSelection()
             err_sel.format.setUnderlineStyle(QTextCharFormat.UnderlineStyle.WaveUnderline)
-            err_sel.format.setUnderlineColor(QColor("#ed8796"))
+            err_sel.format.setUnderlineColor(QColor(colors["danger"]))
             err_sel.format.setToolTip(diag.message)
 
             c = QTextCursor(block)
@@ -1211,14 +1303,36 @@ class EditorWidget(QPlainTextEdit):
     def set_untitled(self, untitled: bool) -> None:
         self._untitled = untitled
 
+    def _replace_text_preserving_cursor(self, text: str) -> None:
+        """Replace the document text without triggering change handlers, keeping the cursor."""
+        cursor = self.textCursor()
+        anchor = min(cursor.anchor(), len(text))
+        pos = min(cursor.position(), len(text))
+        self.blockSignals(True)
+        try:
+            self.setPlainText(text)
+            restored = self.textCursor()
+            restored.setPosition(max(0, anchor))
+            restored.setPosition(max(0, pos), QTextCursor.MoveMode.KeepAnchor)
+            self.setTextCursor(restored)
+        finally:
+            self.blockSignals(False)
+
     def save(self) -> bool:
         try:
             content = self.toPlainText()
+            if get_config().get_bool("editor_trim_trailing_whitespace", False):
+                trimmed = "\n".join(line.rstrip(" \t") for line in content.split("\n"))
+                if trimmed != content:
+                    content = trimmed
+                    self._replace_text_preserving_cursor(trimmed)
             if self._untitled and not self.file_path.exists():
                 self.file_path.parent.mkdir(parents=True, exist_ok=True)
             write_file(self.file_path, content)
             self.document().setModified(False)
             self._untitled = False
+            self._run_diagnostics()
+            self._refresh_extra_selections()
             return True
         except Exception:  # noqa: BLE001
             logger.exception("Failed to save %s", self.file_path)
@@ -1256,6 +1370,7 @@ class EditorWidget(QPlainTextEdit):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
         mods = event.modifiers()
+        tab_size = self._editor_tab_size()
 
         # Inline AI Prompt shortcut (Ctrl+I)
         if key == Qt.Key.Key_I and (mods & Qt.KeyboardModifier.ControlModifier):
@@ -1314,11 +1429,11 @@ class EditorWidget(QPlainTextEdit):
             if not cursor.hasSelection():
                 col = cursor.columnNumber()
                 line_before = cursor.block().text()[:col]
-                if col > 0 and line_before.strip() == "" and col % EDITOR_TAB_SIZE == 0:
+                if col > 0 and line_before.strip() == "" and col % tab_size == 0:
                     cursor.movePosition(
                         QTextCursor.MoveOperation.Left,
                         QTextCursor.MoveMode.KeepAnchor,
-                        EDITOR_TAB_SIZE,
+                        tab_size,
                     )
                     cursor.removeSelectedText()
                     return
@@ -1326,11 +1441,14 @@ class EditorWidget(QPlainTextEdit):
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not mods:
             self._completer_popup.hide()
             self.clear_ghost_text()
+            if not get_config().get_bool("editor_auto_indent", True):
+                super().keyPressEvent(event)
+                return
             cursor = self.textCursor()
             block_text = cursor.block().text()
             indent = len(block_text) - len(block_text.lstrip())
             if block_text.rstrip().endswith(":"):
-                indent += EDITOR_TAB_SIZE
+                indent += tab_size
 
             super().keyPressEvent(event)
             self.textCursor().insertText(" " * indent)
@@ -1343,7 +1461,11 @@ class EditorWidget(QPlainTextEdit):
             Qt.Key.Key_QuoteDbl: ('"', '"'),
             Qt.Key.Key_Apostrophe: ("'", "'"),
         }
-        if key in pairs and not (mods & Qt.KeyboardModifier.ControlModifier):
+        if (
+            key in pairs
+            and not (mods & Qt.KeyboardModifier.ControlModifier)
+            and get_config().get_bool("editor_auto_close_pairs", True)
+        ):
             self._completer_popup.hide()
             open_ch, close_ch = pairs[key]
             cursor = self.textCursor()
@@ -1357,7 +1479,7 @@ class EditorWidget(QPlainTextEdit):
             return
 
         if key == Qt.Key.Key_Tab and not mods:
-            self.textCursor().insertText(" " * EDITOR_TAB_SIZE)
+            self.textCursor().insertText(" " * tab_size)
             return
 
         super().keyPressEvent(event)

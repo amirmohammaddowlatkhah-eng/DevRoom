@@ -17,6 +17,7 @@ from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, QThread, QTimer, Signa
 from PySide6.QtGui import QAction, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -281,6 +282,12 @@ class MainWindow(QMainWindow):
         self._kb_saved_sizes: Optional[tuple[list[int], list[int]]] = None
         self._pending_splitter_sizes: Optional[tuple[list[int], list[int]]] = None
         self._kb_saved_menu_max_height: Optional[int] = None
+        self._load_status_shown = False
+        self._last_load_status_text = ""
+        self._load_progress_timer = QTimer(self)
+        self._load_progress_timer.setInterval(200)
+        self._load_progress_timer.timeout.connect(self._poll_model_load_progress)
+        self._load_progress_timer.start()
         self.touch_controller = TouchModeController(self)
         self.touch_controller.visibility_changed.connect(self._on_keyboard_visibility_changed)
         self.touch_controller.keyboard_opening.connect(self._on_keyboard_opening)
@@ -1242,6 +1249,43 @@ class MainWindow(QMainWindow):
         for assist in self._inline_assists.values():
             assist.set_client(client)
 
+    def _poll_model_load_progress(self) -> None:
+        """Mirror the live model-load size/offload state into the main window."""
+        try:
+            from ai.load_progress import get_load_tracker, short_status, tooltip_text
+
+            snap = get_load_tracker().snapshot()
+        except Exception:  # noqa: BLE001
+            return
+        if snap.active:
+            text = short_status(snap)
+            tip = tooltip_text(snap)
+            self._load_status_shown = True
+            if text != self._last_load_status_text:
+                self._last_load_status_text = text
+                self.status_model.setText(f"Model: loading {snap.model_name}…")
+                self.status_model.setToolTip(tip)
+                self.ai_panel.status_label.setText(text)
+                self.ai_panel.status_label.setToolTip(tip)
+                self.statusBar().showMessage(text)
+            return
+        if self._load_status_shown:
+            self._load_status_shown = False
+            last = self._last_load_status_text
+            self._last_load_status_text = ""
+            if last and self.ai_panel.status_label.text() == last:
+                self.ai_panel.status_label.setText("")
+            self.ai_panel.status_label.setToolTip("")
+            if last and self.statusBar().currentMessage() == last:
+                self.statusBar().clearMessage()
+            self.status_model.setToolTip("")
+            if self._remote_ai_client is not None and self._ai_share.remote_active:
+                return
+            if self._local_ai_available and self._ai_client is not None:
+                self.status_model.setText(f"Model: {self._local_ai_model}")
+            else:
+                self.status_model.setText("Model: not loaded")
+
     def _on_model_loaded(self, event) -> None:
         name = event.payload.get("model_name", "unknown")
         self._local_ai_model = Path(name).stem
@@ -1795,10 +1839,12 @@ class MainWindow(QMainWindow):
                 )
             )
 
-        # 3) Team Voice controls & rooms, 4) AI models, 5) recent projects
+        # 3) Team Voice controls & rooms, 4) AI models, 5) recent projects,
+        # 6) quick theme switching
         self._add_palette_voice_entries(add)
         self._add_palette_model_entries(add)
         self._add_palette_recent_projects(add)
+        self._add_palette_theme_entries(add)
         return entries
 
     def _add_palette_voice_entries(self, add) -> None:
@@ -2120,6 +2166,79 @@ class MainWindow(QMainWindow):
             )
             count += 1
 
+    def _add_palette_theme_entries(self, add) -> None:
+        """Quick theme switching & cycling straight from the command palette."""
+        try:
+            from ui.theme_manager import THEME_ORDER, THEMES, active_theme_choice
+
+            current = active_theme_choice()
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not read theme registry for palette", exc_info=True)
+            return
+        for key in THEME_ORDER:
+            theme = THEMES.get(key)
+            if theme is None:
+                continue
+            add(
+                PaletteEntry(
+                    key=f"theme:{key}",
+                    title=f"Theme: {theme.name}",
+                    subtitle="Current theme" if key == current else theme.tagline,
+                    category="Appearance",
+                    icon_name="check" if key == current else "palette",
+                    icon_color="accent" if key == current else ("pink" if theme.is_light else "purple"),
+                    keywords=(
+                        f"theme appearance color colour ui look {theme.key} "
+                        f"{'light' if theme.is_light else 'dark'} {theme.tagline}"
+                    ),
+                    on_run=lambda k=key: self._palette_apply_theme(k),
+                )
+            )
+        add(
+            PaletteEntry(
+                key="theme:cycle",
+                title="Theme: Cycle to Next Theme",
+                subtitle="Rotate through all built-in themes",
+                category="Appearance",
+                icon_name="refresh",
+                icon_color="teal",
+                keywords="theme appearance cycle next rotate switch ui look",
+                on_run=self._palette_cycle_theme,
+            )
+        )
+
+    def _palette_apply_theme(self, key: str) -> None:
+        """Apply and persist a theme picked from the command palette."""
+        from ui.theme_manager import THEMES, apply_theme
+
+        if key not in THEMES:
+            return
+        cfg = self._config
+        cfg.set("theme", key)
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(
+                app,
+                key,
+                touch=cfg.get_bool("touch_mode"),
+                accent=cfg.get("ui_accent", ""),
+                density=cfg.get("ui_density", "comfortable"),
+                radius=cfg.get_int("ui_radius", 6),
+                ui_font_size=cfg.get_int("ui_font_size", 13),
+            )
+        self._apply_runtime_settings()
+        self.statusBar().showMessage(f"Theme: {THEMES[key].name}", 3000)
+
+    def _palette_cycle_theme(self) -> None:
+        from ui.theme_manager import THEME_ORDER, active_theme_choice
+
+        current = active_theme_choice()
+        try:
+            index = THEME_ORDER.index(current)
+        except ValueError:
+            index = -1
+        self._palette_apply_theme(THEME_ORDER[(index + 1) % len(THEME_ORDER)])
+
     def _palette_load_model(self, rec, already_active: bool = False) -> None:
         if already_active or self._same_file_path(self._config.get("active_model"), rec.path):
             self.statusBar().showMessage(
@@ -2271,9 +2390,34 @@ class MainWindow(QMainWindow):
             else:
                 self.editor_tabs.setTabIcon(i, make_icon("file", None, 14))
 
+    def _apply_theme_chrome(self) -> None:
+        """Re-colour custom-painted main-window chrome for the active theme."""
+        try:
+            from ui.theme_manager import active_colors
+
+            c = active_colors()
+            if hasattr(self, "team_ribbon"):
+                self.team_ribbon.setStyleSheet(
+                    "QFrame#team_ribbon {"
+                    f"  background-color: {c['bg']};"
+                    f"  border-bottom: 1px solid {c['border']};"
+                    "}"
+                )
+            if hasattr(self, "ribbon_status_lbl"):
+                self.ribbon_status_lbl.setStyleSheet(
+                    f"color: {c['success']}; font-weight: bold; font-size: 12px; background: transparent;"
+                )
+            if hasattr(self, "ribbon_follow_lbl"):
+                self.ribbon_follow_lbl.setStyleSheet(
+                    f"color: {c['pink']}; font-weight: bold; font-size: 11px; background: transparent;"
+                )
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not restyle main-window chrome", exc_info=True)
+
     def _apply_touch_ui(self) -> None:
         """Adjust chrome metrics for Touch Mode (called on every theme refresh)."""
         touch = active_touch_mode()
+        self._apply_theme_chrome()
         if hasattr(self, "_toolbar"):
             self._toolbar.setToolButtonStyle(
                 Qt.ToolButtonStyle.ToolButtonTextUnderIcon
@@ -2495,6 +2639,13 @@ class MainWindow(QMainWindow):
         editor = self._current_editor()
         if not editor:
             QMessageBox.information(self, "AI Debug", "Open a Python file first.")
+            return
+        if not self._config.get_bool("inline_debug", True):
+            QMessageBox.information(
+                self,
+                "AI Debug",
+                "AI Debug is turned off. Enable it in Settings → AI (Inline features).",
+            )
             return
         if not self._ai_client:
             QMessageBox.information(
@@ -2733,7 +2884,27 @@ class MainWindow(QMainWindow):
 
     def _on_open_settings(self) -> None:
         dlg = SettingsDialog(self)
-        dlg.exec()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._apply_runtime_settings()
+
+    def _apply_runtime_settings(self) -> None:
+        """Push settings that affect already-open editor/terminal widgets."""
+        try:
+            self.terminal.apply_settings()
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not apply terminal settings")
+        for i in range(self.editor_tabs.count()):
+            widget = self.editor_tabs.widget(i)
+            if isinstance(widget, EditorWidget):
+                try:
+                    widget.apply_settings()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Could not apply editor settings")
+        for assist in list(self._inline_assists.values()):
+            try:
+                assist.apply_settings()
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not apply inline assistant settings")
 
     # ── about ────────────────────────────────────────────────────────────
     def _on_about(self) -> None:

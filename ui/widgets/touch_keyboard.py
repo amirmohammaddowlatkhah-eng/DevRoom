@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.common.icons import register_refresher, set_icon
-from ui.theme_manager import active_theme, active_touch_mode
+from ui.theme_manager import active_touch_mode, is_light_theme
 
 logger = logging.getLogger(__name__)
 
@@ -504,7 +504,7 @@ class ProgrammingKeyboard(QWidget):
 
     # ── appearance ──────────────────────────────────────────────────────
     def _palette(self) -> dict[str, str]:
-        if active_theme() == "light":
+        if is_light_theme():
             return {
                 "bg": "#e6e9ef", "border": "#bcc0cc", "muted": "#6c6f85",
                 "accent": "#1e66f5", "accent_hi": "#4c7df7", "accent_deep": "#1550c8",

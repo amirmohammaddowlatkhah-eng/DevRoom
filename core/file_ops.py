@@ -27,6 +27,42 @@ _last_prune_ts: float = 0.0
 _PRUNE_INTERVAL_SEC = 300  # Prune at most once every 5 minutes
 
 
+def _clamp_int(value, default: int, minimum: int, maximum: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = default
+    return max(minimum, min(maximum, number))
+
+
+def _backup_retention_days() -> int:
+    try:
+        raw = get_config().get_int("backup_retention_days", BACKUP_RETENTION_DAYS)
+    except Exception:  # noqa: BLE001
+        raw = BACKUP_RETENTION_DAYS
+    return _clamp_int(raw, BACKUP_RETENTION_DAYS, 1, 3650)
+
+
+def _backup_max_file_bytes() -> int:
+    try:
+        raw_mb = get_config().get_int(
+            "backup_max_file_mb", BACKUP_FILE_SIZE_LIMIT // (1024 * 1024)
+        )
+    except Exception:  # noqa: BLE001
+        raw_mb = BACKUP_FILE_SIZE_LIMIT // (1024 * 1024)
+    return _clamp_int(raw_mb, 50, 1, 2048) * 1024 * 1024
+
+
+def _backup_max_total_bytes() -> int:
+    try:
+        raw_mb = get_config().get_int(
+            "backup_max_total_mb", BACKUP_TOTAL_SIZE_LIMIT // (1024 * 1024)
+        )
+    except Exception:  # noqa: BLE001
+        raw_mb = BACKUP_TOTAL_SIZE_LIMIT // (1024 * 1024)
+    return _clamp_int(raw_mb, 500, 1, 10240) * 1024 * 1024
+
+
 def _backup_root_for_today() -> Path:
     stamp = datetime.now().strftime("%Y-%m-%d")
     return BACKUPS_DIR / stamp
@@ -51,7 +87,7 @@ def backup_file(path: Path) -> Path | None:
     try:
         if not path.exists() or not path.is_file():
             return None
-        if path.stat().st_size > BACKUP_FILE_SIZE_LIMIT:
+        if path.stat().st_size > _backup_max_file_bytes():
             logger.info("Skipping backup (too large): %s", path)
             return None
 
@@ -75,13 +111,27 @@ def _maybe_prune_backups() -> None:
     _prune_backups()
 
 
-def _prune_backups() -> None:
-    """Enforce total size and retention limits."""
+def _prune_backups(
+    retention_days: int | None = None,
+    max_total_bytes: int | None = None,
+) -> int:
+    """Enforce total size and retention limits. Returns removed file count."""
+    removed = 0
     try:
         if not BACKUPS_DIR.exists():
-            return
+            return 0
 
-        cutoff = datetime.now() - timedelta(days=BACKUP_RETENTION_DAYS)
+        days = (
+            _clamp_int(retention_days, BACKUP_RETENTION_DAYS, 1, 3650)
+            if retention_days is not None
+            else _backup_retention_days()
+        )
+        total_limit = (
+            max(1, int(max_total_bytes))
+            if max_total_bytes is not None
+            else _backup_max_total_bytes()
+        )
+        cutoff = datetime.now() - timedelta(days=days)
         for day_dir in BACKUPS_DIR.iterdir():
             if not day_dir.is_dir():
                 continue
@@ -90,7 +140,11 @@ def _prune_backups() -> None:
             except ValueError:
                 continue
             if day < cutoff:
-                shutil.rmtree(day_dir, ignore_errors=True)
+                try:
+                    removed += sum(1 for p in day_dir.rglob("*") if p.is_file())
+                    shutil.rmtree(day_dir, ignore_errors=True)
+                except OSError:
+                    continue
 
         all_files: list[tuple[float, Path]] = []
         total = 0
@@ -103,19 +157,38 @@ def _prune_backups() -> None:
                 except OSError:
                     continue
 
-        if total > BACKUP_TOTAL_SIZE_LIMIT:
+        if total > total_limit:
             all_files.sort(key=lambda x: x[0])
             for _mtime, p in all_files:
-                if total <= BACKUP_TOTAL_SIZE_LIMIT:
+                if total <= total_limit:
                     break
                 try:
                     size = p.stat().st_size
                     p.unlink()
                     total -= size
+                    removed += 1
                 except OSError:
                     continue
     except Exception:  # noqa: BLE001
         logger.exception("Backup pruning failed")
+    return removed
+
+
+def prune_backups_now(
+    retention_days: int | None = None,
+    max_total_bytes: int | None = None,
+) -> int:
+    """Run backup pruning immediately with optional limit overrides."""
+    global _last_prune_ts
+    _last_prune_ts = time.time()
+    return _prune_backups(retention_days=retention_days, max_total_bytes=max_total_bytes)
+
+
+def clear_all_backups() -> int:
+    """Delete every backup file/folder. Returns the number of removed files."""
+    from app.storage import clear_directory
+
+    return clear_directory(BACKUPS_DIR)
 
 
 def read_file(path: Path | str) -> str:

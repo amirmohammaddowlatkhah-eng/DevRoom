@@ -1,7 +1,8 @@
 """
 Agentic loop.
 1. Sends messages + conversation history + IDE context to the model
-2. Executes tool calls immediately (NO confirmation prompts, no restrictions)
+2. Executes tool calls immediately (NO confirmation prompts) inside the active
+   project root only — every tool refuses to run when no project path exists
 3. Feeds results back to the model until a final answer is produced
 4. Reports live whether the CMD tool is currently in use
 """
@@ -10,24 +11,36 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Callable, Optional
+import time
+from datetime import datetime
+from typing import Callable, Optional, Union
 
+from agent import compaction
 from agent.context import get_context
 from agent.memory import recall, remember
 from agent.prompt_builder import build_system_prompt
 from agent.tools.registry import get_tool_registry
+from agent.tools.scope import (
+    get_project_root,
+    get_project_root_info,
+    no_project_error,
+    project_root_scope,
+)
+from ai import token_usage
 from ai.client import AIClientError, LlamaClient
 from app.config import get_config
 from app.constants import AIEditorMode, ToolMode
 
 logger = logging.getLogger(__name__)
 
-MAX_STEPS = 30
 TRUNCATION_MARKER = "[TRUNCATED_BY_TOKENS]"
 
 ConfirmCallback = Callable[[str, dict], bool]
 StatusCallback = Callable[[str], None]
 CmdStatusCallback = Callable[[bool, str], None]
+ToolEventCallback = Callable[[dict], None]
+ContextResetCallback = Callable[[dict], None]
+UsageCallback = Callable[[dict], None]
 
 # Names the model might use for the CMD tool; all map to `run_command`.
 CMD_TOOL_ALIASES = {
@@ -36,6 +49,9 @@ CMD_TOOL_ALIASES = {
 }
 
 _CMD_STATUS_LINE_RE = re.compile(r"(?im)^[ \t]*(?:🖥️\s*)?CMD\s*tool\s*:.*(?:\r?\n)?")
+
+# Tools that reach the internet; hidden and refused when "Allow AI to search the web" is off.
+_WEB_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
 
 
 def _canonical_tool_name(name: str) -> str:
@@ -57,6 +73,11 @@ class AgentLoop:
         on_status: Optional[StatusCallback] = None,
         is_cancelled: Optional[Callable[[], bool]] = None,
         on_cmd_status: Optional[CmdStatusCallback] = None,
+        on_tool_event: Optional[ToolEventCallback] = None,
+        on_context_reset: Optional[ContextResetCallback] = None,
+        on_usage: Optional[UsageCallback] = None,
+        session_id: str = "default",
+        checkpoint_dir=None,
     ) -> None:
         self._client = client
         # Kept for backward compatibility; tools are always auto-approved now.
@@ -64,13 +85,90 @@ class AgentLoop:
         self._on_status = on_status or (lambda msg: None)
         self._is_cancelled = is_cancelled or (lambda: False)
         self._on_cmd_status = on_cmd_status or (lambda active, cmd: None)
+        self._on_tool_event = on_tool_event or (lambda event: None)
+        self._on_context_reset = on_context_reset or (lambda info: None)
+        self._on_usage = on_usage or (lambda info: None)
+        self._session_id = session_id or "default"
+        self._checkpoint_dir = checkpoint_dir
         self._config = get_config()
+        self.last_checkpoint = ""
+        self.last_usage: dict = {}
+
+    def _cfg_bool(self, key: str, default: bool = False) -> bool:
+        try:
+            getter = getattr(self._config, "get_bool", None)
+            if callable(getter):
+                return bool(getter(key, default))
+            val = self._config.get(key, default)
+            if isinstance(val, str):
+                return val.lower() == "true"
+            return bool(val)
+        except Exception:  # noqa: BLE001
+            return default
 
     def _set_cmd_status(self, active: bool, command: str = "") -> None:
         try:
             self._on_cmd_status(active, command)
         except Exception:  # noqa: BLE001
             logger.debug("cmd status callback failed", exc_info=True)
+
+    def _emit_tool_event(self, event: dict) -> None:
+        try:
+            self._on_tool_event(event)
+        except Exception:  # noqa: BLE001
+            logger.debug("tool event callback failed", exc_info=True)
+
+    def _set_status(self, text: str) -> None:
+        try:
+            self._on_status(text)
+        except Exception:  # noqa: BLE001
+            logger.debug("status callback failed", exc_info=True)
+
+    def _emit_context_reset(self, info: dict) -> None:
+        try:
+            self._on_context_reset(info)
+        except Exception:  # noqa: BLE001
+            logger.debug("context reset callback failed", exc_info=True)
+
+    def _emit_usage(self, info: dict) -> None:
+        self.last_usage = dict(info)
+        try:
+            self._on_usage(self.last_usage)
+        except Exception:  # noqa: BLE001
+            logger.debug("usage callback failed", exc_info=True)
+
+    def _build_reset_messages(
+        self,
+        system: str,
+        checkpoint_text: str,
+        tools: Optional[list[dict]],
+        context_window: int,
+    ) -> tuple[list[dict], str]:
+        """Build the fresh post-compaction prompt from the checkpoint text."""
+        seed = compaction.build_continuation_prompt(checkpoint_text)
+        base = compaction.estimate_prompt_tokens(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": compaction.build_continuation_prompt("")},
+            ],
+            tools or None,
+        ) + 32
+        available = compaction.compaction_trigger_tokens(context_window) - base
+        if available > 0 and compaction.estimate_text_tokens(checkpoint_text) > available:
+            checkpoint_text = compaction.clip_text_to_tokens(
+                checkpoint_text, max(48, available), keep_tail_ratio=0.25
+            )
+            try:
+                compaction.save_checkpoint(
+                    self._session_id, checkpoint_text, directory=self._checkpoint_dir
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not update compacted checkpoint file", exc_info=True)
+            seed = compaction.build_continuation_prompt(checkpoint_text)
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": seed},
+        ], checkpoint_text
 
     def _finalize_response(self, text: str, cmd_used: bool, commands: list[str]) -> str:
         """Attach the canonical live CMD-tool usage line to every answer."""
@@ -84,9 +182,15 @@ class AgentLoop:
             footer = "🖥️ CMD tool: not in use."
         return f"{cleaned}\n\n{footer}" if cleaned else footer
 
-    def run(self, user_message: str, history: Optional[list[dict]] = None) -> str:
+    def run(
+        self,
+        user_message: str,
+        history: Optional[list[dict]] = None,
+        checkpoint: str = "",
+    ) -> str:
         """
-        Process one user message with optional prior chat history.
+        Process one user message with optional prior chat history and an optional
+        saved continuation brief from an earlier compaction.
         Returns the model's final text response.
         """
         mode = self._config.get("ai_editor_mode", AIEditorMode.CHAT.value)
@@ -94,34 +198,142 @@ class AgentLoop:
         ctx = get_context().to_prompt()
         if ctx:
             system += "\n\nCurrent IDE Context:\n" + ctx
+        try:
+            scope_info = get_project_root_info()
+        except Exception:  # noqa: BLE001
+            scope_info = {}
+        if scope_info.get("root"):
+            system += (
+                "\n\nActive project root: "
+                f"{scope_info['root']} (source: {scope_info.get('source') or 'project'}). "
+                "All tools are restricted to this root; relative paths resolve inside it."
+            )
+        else:
+            system += (
+                "\n\n⚠️ NO PROJECT PATH IS AVAILABLE. Every tool call will return a "
+                "no-project error until the user opens a main project, selects a "
+                "project with a workspace folder in Project Management, or opens a "
+                "folder in the Local files tree. Tell the user this instead of "
+                "trying to access files outside a project."
+            )
+        now_local = datetime.now().astimezone()
+        system += (
+            "\n\nCurrent local date & time: "
+            f"{now_local.strftime('%A, %Y-%m-%d %H:%M:%S %Z')} "
+            f"(UTC offset {now_local.strftime('%z')}). "
+            "Use get_current_time / calculate_time for other timezones or date math."
+        )
+
+        # Always expose every tool (CMD, files, web, code, memory) — no restrictions.
+        tools = self._get_tools_for_mode(self._config.get("tool_mode", ToolMode.AUTO.value))
+        context_window = compaction.resolve_context_window(self._client, self._config)
 
         messages: list[dict] = [{"role": "system", "content": system}]
-        if history:
-            for m in history[-12:]:
-                if m.get("role") in ("user", "assistant") and m.get("content"):
-                    messages.append({"role": m["role"], "content": m["content"]})
+        history_items = [m for m in (history or []) if isinstance(m, dict)]
+        seed_checkpoint = (checkpoint or "").strip()
+        if seed_checkpoint:
+            seed = compaction.build_continuation_prompt(seed_checkpoint)
+            # A post-compaction history may start with the assistant reply that
+            # followed the checkpoint; fold it into the seed so the chat
+            # normaliser does not discard a leading assistant message.
+            leading: list[str] = []
+            while history_items and history_items[0].get("role") == "assistant":
+                item = history_items.pop(0)
+                text = str(item.get("content") or "").strip()
+                if text:
+                    leading.append(text)
+            if leading:
+                seed += (
+                    "\n\nAssistant's most recent reply (for continuity only):\n"
+                    + "\n\n".join(leading[-2:])
+                )
+            messages.append({"role": "user", "content": seed})
+            self.last_checkpoint = seed_checkpoint
+        for m in history_items[-12:]:
+            if m.get("role") in ("user", "assistant") and m.get("content"):
+                messages.append({"role": m["role"], "content": m["content"]})
 
         if not messages or messages[-1].get("content") != user_message:
             messages.append({"role": "user", "content": user_message})
 
-        # Always expose every tool (CMD, files, web, code, memory) — no restrictions.
-        tools = self._get_tools_for_mode(self._config.get("tool_mode", ToolMode.AUTO.value))
-
         final_text = ""
         cmd_used = False
         cmd_commands: list[str] = []
+        step = 0
+        calibration = 1.0
+        just_compacted = False
+        force_compact = False
+        self.last_usage = {}
+        cumulative_prompt = 0
+        cumulative_completion = 0
+        cumulative_total = 0
 
-        for step in range(MAX_STEPS):
+        # Run until the model produces a final answer, the user cancels, or the
+        # model call fails. There is intentionally no fixed step limit.
+        while True:
             if self._is_cancelled():
                 return "⏹️ Cancelled by user."
 
-            logger.debug("Agent step %d", step + 1)
-            self._on_status(f"🧠 Reasoning (step {step + 1}/{MAX_STEPS})...")
+            estimated_raw = compaction.estimate_prompt_tokens(messages, tools or None)
+            estimated = int(estimated_raw * calibration)
+            trigger = compaction.compaction_trigger_tokens(context_window)
+
+            # Context compaction: compact shortly before the token ceiling, then
+            # replace the active context with the saved continuation brief.
+            if force_compact or (not just_compacted and estimated >= trigger and len(messages) > 1):
+                self._set_status(compaction.COMPACTING_STATUS)
+                try:
+                    result = compaction.compact_conversation(
+                        self._client,
+                        messages,
+                        context_window=context_window,
+                        session_id=self._session_id,
+                        directory=self._checkpoint_dir,
+                        tools=tools or None,
+                        is_cancelled=self._is_cancelled,
+                    )
+                    new_checkpoint = (result.checkpoint or "").strip()
+                except Exception:  # noqa: BLE001
+                    logger.warning("Compaction failed; using deterministic brief", exc_info=True)
+                    new_checkpoint = compaction._build_fallback_checkpoint(messages[1:])
+                if self._is_cancelled():
+                    return "⏹️ Cancelled by user."
+                if not new_checkpoint:
+                    new_checkpoint = compaction._build_fallback_checkpoint(messages[1:])
+
+                cleared = max(0, len(messages) - 1)
+                messages, new_checkpoint = self._build_reset_messages(
+                    system, new_checkpoint, tools or None, context_window
+                )
+                self.last_checkpoint = new_checkpoint
+                self._emit_context_reset({
+                    "checkpoint": new_checkpoint,
+                    "session_id": self._session_id,
+                    "cleared_messages": cleared,
+                })
+                final_text = ""
+                calibration = 1.0
+                just_compacted = True
+                force_compact = False
+                continue
+
+            step += 1
+            logger.debug("Agent step %d", step)
+            self._set_status(f"🧠 Reasoning (step {step})...")
             try:
                 response = self._client.chat(messages, tools=tools or None)
             except AIClientError as exc:
+                if compaction.is_context_overflow_error(exc) and not just_compacted:
+                    logger.info("Context overflow reported by model; compacting and retrying")
+                    force_compact = True
+                    continue
                 logger.error("Model call failed: %s", exc)
                 return f"⚠️ Model error: {exc}"
+
+            just_compacted = False
+            actual_prompt = compaction.extract_prompt_tokens(response)
+            if actual_prompt > 0 and estimated_raw > 0:
+                calibration = max(0.5, min(2.5, actual_prompt / estimated_raw))
 
             choice = (response.get("choices") or [{}])[0]
             finish_reason = (choice.get("finish_reason") or "").strip().lower()
@@ -131,6 +343,47 @@ class AgentLoop:
 
             if content:
                 final_text = content
+
+            # Report real token usage (or a conservative estimate when an
+            # OpenAI-compatible server omits it) for the live chat meter.
+            parsed = token_usage.extract_token_usage(response)
+            prompt_tokens = parsed.prompt_tokens
+            completion_tokens = parsed.completion_tokens
+            total_tokens = parsed.total_tokens
+            usage_estimated = False
+            if prompt_tokens <= 0:
+                prompt_tokens = compaction.estimate_prompt_tokens(messages, tools or None)
+                usage_estimated = True
+            if completion_tokens <= 0:
+                completion_parts: list[str] = []
+                if content:
+                    completion_parts.append(str(content))
+                if tool_calls:
+                    try:
+                        completion_parts.append(json.dumps(tool_calls, ensure_ascii=False))
+                    except (TypeError, ValueError):
+                        completion_parts.append(str(tool_calls))
+                completion_tokens = compaction.estimate_text_tokens(
+                    "\n".join(completion_parts)
+                )
+                usage_estimated = True
+            if total_tokens <= 0 or usage_estimated:
+                total_tokens = prompt_tokens + completion_tokens
+            cumulative_prompt += prompt_tokens
+            cumulative_completion += completion_tokens
+            cumulative_total += total_tokens
+            usage = token_usage.TokenUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                context_window=context_window,
+                step=step,
+                cumulative_prompt_tokens=cumulative_prompt,
+                cumulative_completion_tokens=cumulative_completion,
+                cumulative_total_tokens=cumulative_total,
+                estimated=usage_estimated,
+            )
+            self._emit_usage(usage.to_dict())
 
             if not tool_calls:
                 base = self._finalize_response(final_text or "(no response)", cmd_used, cmd_commands)
@@ -163,24 +416,42 @@ class AgentLoop:
                 else:
                     self._on_status(f"🔧 Running tool: {tool_name}...")
 
+                self._emit_tool_event({
+                    "phase": "start",
+                    "id": call_id,
+                    "name": canonical,
+                    "raw_name": tool_name,
+                    "args": args,
+                })
+                started = time.perf_counter()
                 try:
                     result = self._execute_tool(tool_name, args)
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Tool '%s' crashed", tool_name)
+                    result = {"ok": False, "error": str(exc)}
                 finally:
                     if is_cmd:
                         self._set_cmd_status(False, "")
                         self._on_status("🖥️ CMD tool: not in use")
+
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                ok = bool(result.get("ok", True)) if isinstance(result, dict) else True
+                self._emit_tool_event({
+                    "phase": "end",
+                    "id": call_id,
+                    "name": canonical,
+                    "raw_name": tool_name,
+                    "args": args,
+                    "ok": ok,
+                    "result": result,
+                    "duration_ms": duration_ms,
+                })
 
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,
                     "content": json.dumps(result, ensure_ascii=False),
                 })
-
-        logger.warning("Agent hit MAX_STEPS=%d", MAX_STEPS)
-        base = self._finalize_response(
-            final_text or "⚠️ Reached maximum reasoning steps.", cmd_used, cmd_commands
-        )
-        return f"{base}\n\n{TRUNCATION_MARKER}"
 
     def _get_tools_for_mode(self, mode: str) -> list[dict]:
         # All tools are always visible — CMD tool included — regardless of mode.
@@ -217,6 +488,12 @@ class AgentLoop:
                 },
             },
         ])
+        if not self._cfg_bool("allow_web_search", True):
+            schemas = [
+                schema
+                for schema in schemas
+                if (schema.get("function") or {}).get("name") not in _WEB_TOOL_NAMES
+            ]
         return schemas
 
     def _parse_tool_call(self, tc: dict) -> tuple[str, dict, str]:
@@ -233,21 +510,36 @@ class AgentLoop:
         return name, args, call_id
 
     def _execute_tool(self, name: str, args: dict) -> dict:
-        if name == "remember":
-            return remember(args.get("key", ""), args.get("value", ""))
-        if name == "recall":
-            return recall(args.get("key", ""))
+        # Every AI tool call — memory, web, time, file, shell, code — requires a
+        # valid project root; otherwise return a clear no-project error.
+        root = get_project_root()
+        if root is None:
+            return no_project_error()
+        if not isinstance(args, dict):
+            args = {}
 
-        name = _canonical_tool_name(name)
-        registry = get_tool_registry()
-        tool = registry.get(name)
-        if not tool:
-            return {"ok": False, "error": f"Unknown tool: {name}"}
+        with project_root_scope(root):
+            if name == "remember":
+                return remember(args.get("key", ""), args.get("value", ""))
+            if name == "recall":
+                return recall(args.get("key", ""))
 
-        # No confirmation checks: every tool runs immediately with full access.
-        try:
-            result = tool.run(**args)
-            return result if isinstance(result, dict) else {"ok": True, "result": result}
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Tool '%s' failed", name)
-            return {"ok": False, "error": str(exc)}
+            name = _canonical_tool_name(name)
+            if name in _WEB_TOOL_NAMES and not self._cfg_bool("allow_web_search", True):
+                return {
+                    "ok": False,
+                    "error": "Web access is disabled. Enable “Allow AI to search the web” in Settings → AI.",
+                }
+            registry = get_tool_registry()
+            tool = registry.get(name)
+            if not tool:
+                return {"ok": False, "error": f"Unknown tool: {name}"}
+
+            # No confirmation checks: every tool runs immediately, but only
+            # inside the active project root enforced by agent.tools.scope.
+            try:
+                result = tool.run(**args)
+                return result if isinstance(result, dict) else {"ok": True, "result": result}
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Tool '%s' failed", name)
+                return {"ok": False, "error": str(exc), "code": getattr(exc, "code", "error")}

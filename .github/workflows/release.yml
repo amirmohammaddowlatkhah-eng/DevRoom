@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.0.2 → builds the Windows installer, writes checksums.txt
+# Push a tag like v0.0.3 → builds the Windows installer, writes checksums.txt
 # and publishes a public GitHub Release that DevRoom's silent auto-updater
 # picks up automatically.  The release body is taken from CHANGELOG.md.
 on:

@@ -16,8 +16,8 @@ from __future__ import annotations
 APP_NAME = "DevRoom"
 
 # ── Current version ──────────────────────────────────────────────────────
-APP_VERSION = "0.0.2"
-APP_VERSION_NUMERIC = (0, 0, 2, 0)   # Windows FILEVERSION / PRODUCTVERSION
+APP_VERSION = "0.0.3"
+APP_VERSION_NUMERIC = (0, 0, 3, 0)   # Windows FILEVERSION / PRODUCTVERSION
 
 # ── Release channel (GitHub) ─────────────────────────────────────────────
 GITHUB_OWNER = "amirmohammaddowlatkhah-eng"

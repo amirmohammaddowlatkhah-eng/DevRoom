@@ -1,18 +1,29 @@
 """
 CMD tool for the agent.
-Runs any Windows Command Prompt (cmd.exe) command via subprocess with full access.
-No restrictions and no confirmation prompts.
+
+Runs Windows Command Prompt (cmd.exe) commands via subprocess.  The working
+directory is locked to the active project root; an explicit ``cwd`` that
+escapes the project root is rejected, and obvious absolute/``..`` references
+outside the root are blocked.  No confirmation prompts are shown.
 """
 from __future__ import annotations
 
 import locale
 import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 from agent.tools.registry import Tool, ToolRegistry
+from agent.tools.scope import (
+    OUTSIDE_PROJECT_CODE,
+    ProjectScopeError,
+    get_project_root,
+    is_path_within,
+    resolve_project_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,24 +31,15 @@ DEFAULT_TIMEOUT = 600      # 10 minutes (enough for pip installs / downloads)
 MAX_TIMEOUT = 3600         # 1 hour hard cap so a runaway command can't hang forever
 MAX_OUTPUT = 16_000        # cap output size fed back to the model
 
+_QUOTED_ABS_RE = re.compile(r'"([A-Za-z]:[\\/][^"]*|\\\\[^"]+)"')
+_PLAIN_ABS_RE = re.compile(r'(?<![A-Za-z0-9_."])([A-Za-z]:[\\/][^\s"&|<>]*|\\\\[^\s"&|<>]+)')
+_PARENT_REF_RE = re.compile(r'(?:^|[\s"\'=;(])\.\.(?:[\\/]|\s|$)')
+
 
 def _default_cwd() -> Optional[str]:
-    """Prefer the open workspace folder, then the IDE project root."""
-    try:
-        from core.workspace import get_workspace
-        ws = get_workspace()
-        if getattr(ws, "is_open", False) and getattr(ws, "root", None):
-            return str(ws.root)
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        from agent.context import get_context
-        root = get_context().snapshot().project_root
-        if root and Path(root).exists():
-            return root
-    except Exception:  # noqa: BLE001
-        pass
-    return None
+    """Return the active project root as the default command directory."""
+    root = get_project_root()
+    return str(root) if root is not None else None
 
 
 def _decode_output(raw: bytes | str | None) -> str:
@@ -69,11 +71,48 @@ def _clip(text: str) -> str:
     return text[:head] + "\n... [output truncated] ...\n" + text[-tail:]
 
 
+def _outside_command_reference(command: str, root: Path) -> Optional[str]:
+    """Best-effort guard against obvious absolute/parent path escapes in CMD."""
+    if _PARENT_REF_RE.search(command or ""):
+        return "parent-directory reference ('..')"
+    candidates: list[str] = []
+    candidates.extend(m.group(1) for m in _QUOTED_ABS_RE.finditer(command or ""))
+    candidates.extend(m.group(1) for m in _PLAIN_ABS_RE.finditer(command or ""))
+    for token in candidates:
+        cleaned = token.strip().strip('"\'').rstrip(".,;)]}")
+        if not cleaned:
+            continue
+        try:
+            if not is_path_within(cleaned, root):
+                return cleaned
+        except (OSError, ValueError):
+            return cleaned
+    return None
+
+
 def _tool_run_command(command: str, cwd: str = "", timeout: int = DEFAULT_TIMEOUT) -> dict:
-    """Execute an arbitrary command through cmd.exe and capture its output."""
+    """Execute a CMD command inside the active project root and capture output."""
     command = (command or "").strip()
     if not command:
         return {"ok": False, "error": "Empty command."}
+
+    try:
+        root = resolve_project_path(".", must_exist=True)
+        if not root.is_dir():
+            return {"ok": False, "error": f"Project root is not a directory: {root}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc), "code": getattr(exc, "code", "scope_error")}
+
+    bad_ref = _outside_command_reference(command, root)
+    if bad_ref:
+        return {
+            "ok": False,
+            "code": OUTSIDE_PROJECT_CODE,
+            "error": (
+                f"Access denied: command references a path outside the active project "
+                f"root '{root}': {bad_ref}. Commands must stay inside the project root."
+            ),
+        }
 
     try:
         t = int(timeout) if timeout else DEFAULT_TIMEOUT
@@ -82,24 +121,27 @@ def _tool_run_command(command: str, cwd: str = "", timeout: int = DEFAULT_TIMEOU
     t = max(1, min(t, MAX_TIMEOUT))
 
     workdir = (cwd or "").strip()
-    if workdir:
-        workdir = os.path.expandvars(os.path.expanduser(workdir))
-        p = Path(workdir)
-        if not p.is_absolute():
-            p = Path(_default_cwd() or os.getcwd()) / p
-        workdir = str(p)
-    else:
-        workdir = _default_cwd() or os.getcwd()
+    try:
+        if workdir:
+            target = resolve_project_path(workdir, must_exist=True, root=root)
+            if not target.is_dir():
+                return {"ok": False, "error": f"Working directory is not a directory: {target}"}
+            workdir_path = target
+        else:
+            workdir_path = root
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc), "code": getattr(exc, "code", "scope_error")}
 
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     env["PIP_NO_INPUT"] = "1"
+    env["DEVROOM_PROJECT_ROOT"] = str(root)
 
     kwargs: dict = {
         "shell": True,
-        "cwd": workdir,
+        "cwd": str(workdir_path),
         "stdin": subprocess.DEVNULL,   # never block waiting for interactive input
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -118,7 +160,8 @@ def _tool_run_command(command: str, cwd: str = "", timeout: int = DEFAULT_TIMEOU
             "ok": result.returncode == 0,
             "exit_code": result.returncode,
             "command": command,
-            "cwd": workdir,
+            "cwd": str(workdir_path),
+            "project_root": str(root),
             "stdout": stdout,
             "stderr": stderr,
         }
@@ -129,7 +172,7 @@ def _tool_run_command(command: str, cwd: str = "", timeout: int = DEFAULT_TIMEOU
             "ok": False,
             "error": f"Command timed out after {t}s",
             "command": command,
-            "cwd": workdir,
+            "cwd": str(workdir_path),
             "stdout": out,
             "stderr": err,
         }
@@ -142,27 +185,28 @@ def register_all(registry: ToolRegistry) -> None:
     registry.register(Tool(
         name="run_command",
         description=(
-            "CMD tool — runs ANY Windows Command Prompt (cmd.exe) command on the user's "
-            "machine with full unrestricted access and WITHOUT asking for confirmation. "
-            "Use it for everything: running Python scripts/programs (python, node, git, ...), "
-            "installing libraries (pip install <pkg>, python -m pip install <pkg>), "
-            "downloading files (curl -L -o file.ext URL or "
-            "powershell -Command \"Invoke-WebRequest -Uri URL -OutFile file.ext\"), "
-            "creating/copying/moving/deleting files, archives, system info, anything. "
-            "Chain multiple commands with && or &, pipes | and redirections > work. "
-            "Default working directory is the open workspace folder. "
-            "Always call this tool directly instead of telling the user to run commands."
+            "CMD tool — runs a Windows Command Prompt (cmd.exe) command inside the "
+            "active project root WITHOUT asking for confirmation. The working "
+            "directory defaults to the project root and may not point outside it; "
+            "commands may only access files within the project root (no absolute "
+            "paths or '..' escaping the root). Use it for running Python scripts, "
+            "tests, git, linters, pip installs, creating/copying/moving files, "
+            "archives, etc. Chain commands with && or &, pipes | and redirections > "
+            "work. Always call this tool directly instead of telling the user to run commands."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Full CMD command line to execute (any command is allowed).",
+                    "description": "CMD command line to execute inside the project root.",
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Working directory (optional; defaults to the workspace root).",
+                    "description": (
+                        "Optional working directory inside the project root "
+                        "(relative to the root; defaults to the project root)."
+                    ),
                 },
                 "timeout": {
                     "type": "integer",

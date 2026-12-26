@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-# "0.0.1", "v0.0.2", "1.2.3-beta", "1.2", "1.2.3.4"
+# "0.0.1", "v0.0.3", "1.2.3-beta", "1.2", "1.2.3.4"
 _VERSION_RE = re.compile(
     r"^\s*[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(?:[-+._\s]?([0-9A-Za-z.\-]+))?\s*$"
 )
@@ -40,7 +40,7 @@ def is_newer(remote: object, current: object) -> bool:
 
     * Numeric parts are compared left to right.
     * For identical numbers, a stable release beats a pre-release
-      (``0.0.2`` > ``0.0.2-beta``); different pre-release tags are not
+      (``0.0.3`` > ``0.0.3-beta``); different pre-release tags are not
       considered an upgrade over each other.
     """
     remote_parsed = parse_version(remote)

@@ -14,6 +14,7 @@ from PySide6.QtCore import QProcess
 from PySide6.QtGui import QFont, QTextCursor
 from PySide6.QtWidgets import QLineEdit, QPlainTextEdit, QVBoxLayout, QWidget
 
+from app.config import get_config
 from app.constants import EventTopic
 from app.python_runtime import get_python_executable
 from core.events import get_bus
@@ -21,6 +22,10 @@ from core.workspace import get_workspace
 
 logger = logging.getLogger(__name__)
 _PROMPT = "❯ "
+
+
+def _auto_shell() -> str:
+    return "cmd.exe" if os.name == "nt" else "/bin/sh"
 
 
 class TerminalWidget(QWidget):
@@ -40,8 +45,6 @@ class TerminalWidget(QWidget):
 
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
-        self.output.setFont(QFont("Cascadia Code", 10))
-        self.output.setMaximumBlockCount(5000)
         layout.addWidget(self.output)
 
         self.input = QLineEdit()
@@ -49,9 +52,35 @@ class TerminalWidget(QWidget):
         self.input.returnPressed.connect(self._on_input_entered)
         layout.addWidget(self.input)
 
+        self.apply_settings()
         self._print_welcome()
 
+    def apply_settings(self) -> None:
+        """Re-read terminal appearance and behaviour settings from config."""
+        cfg = get_config()
+        family = str(cfg.get("terminal_font_family") or "Cascadia Code").strip() or "Cascadia Code"
+        try:
+            size = int(cfg.get_int("terminal_font_size", 10) or 10)
+        except (TypeError, ValueError):
+            size = 10
+        self.output.setFont(QFont(family, max(6, min(48, size))))
+        try:
+            scrollback = int(cfg.get_int("terminal_scrollback", 5000) or 5000)
+        except (TypeError, ValueError):
+            scrollback = 5000
+        self.output.setMaximumBlockCount(max(100, min(200000, scrollback)))
+
+    def _configured_shell(self) -> str:
+        raw = str(get_config().get("terminal_shell", "") or "").strip()
+        if raw:
+            raw = raw.strip('"').strip("'").strip()
+            if raw:
+                return raw
+        return _auto_shell()
+
     def _on_project_opened(self, event) -> None:
+        if not get_config().get_bool("terminal_follow_workspace", True):
+            return
         path = event.payload.get("path")
         if path and Path(path).is_dir():
             self._cwd = Path(path)
@@ -124,10 +153,15 @@ class TerminalWidget(QWidget):
         proc.readyReadStandardOutput.connect(lambda: self._on_output(proc))
         proc.finished.connect(lambda code, _s: self._on_finished(proc, code))
 
+        shell = self._configured_shell()
+        name = Path(shell).name.lower()
         if os.name == "nt":
-            proc.start("cmd.exe", ["/c", cmd])
+            if name in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"):
+                proc.start(shell, ["-NoLogo", "-Command", cmd])
+            else:
+                proc.start(shell, ["/c", cmd])
         else:
-            proc.start("/bin/sh", ["-c", cmd])
+            proc.start(shell, ["-c", cmd])
 
         if not proc.waitForStarted(3000):
             self._append(f"Failed to start: {cmd}\n")

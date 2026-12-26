@@ -110,6 +110,11 @@ class JsonMemoryStore(MemoryStore):
         except Exception:  # noqa: BLE001
             logger.exception("Failed to delete conversation %s", conv_id)
 
+    def clear_global(self) -> None:
+        """Forget every saved global memory value and project reference."""
+        self._global = GlobalMemory()
+        self._save_global()
+
     def create_conversation(self, title: str = "New Conversation") -> str:
         conv_id = str(uuid.uuid4())
         data = ConversationMemory(id=conv_id, created_at=_now(), title=title).model_dump()

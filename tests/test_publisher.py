@@ -18,7 +18,7 @@ from publisher.settings import DEFAULTS, load_settings, parse_topics, save_setti
 
 
 # ── versions ─────────────────────────────────────────────────────────────
-@pytest.mark.parametrize("raw,expected", [("0.0.2", "0.0.2"), ("v1.2.3", "1.2.3"), (" v10.20.30 ", "10.20.30")])
+@pytest.mark.parametrize("raw,expected", [("0.0.3", "0.0.3"), ("v1.2.3", "1.2.3"), (" v10.20.30 ", "10.20.30")])
 def test_normalize_version_input(raw, expected):
     assert ops.normalize_version_input(raw) == expected
 
@@ -30,7 +30,7 @@ def test_normalize_version_input_rejects(bad):
 
 
 def test_next_patch():
-    assert ops.next_patch("0.0.1") == "0.0.2"
+    assert ops.next_patch("1.2.3") == "1.2.4"
     assert ops.next_patch("v1.9.9") == "1.9.10"
     assert ops.next_patch("2.10.99") == "2.10.100"
 
@@ -67,25 +67,25 @@ First release.
 
 
 def test_upsert_changelog_inserts_new_section_with_links():
-    out = ops.upsert_changelog(SAMPLE, "0.0.2", "2026-12-25", "### Added\n\n- Shiny thing", "o", "r")
-    assert "## [0.0.2] - 2026-12-25" in out
-    assert out.index("## [Unreleased]") < out.index("## [0.0.2]") < out.index("## [0.0.1]")
+    out = ops.upsert_changelog(SAMPLE, "0.0.3", "2026-12-25", "### Added\n\n- Shiny thing", "o", "r")
+    assert "## [0.0.3] - 2026-12-25" in out
+    assert out.index("## [Unreleased]") < out.index("## [0.0.3]") < out.index("## [0.0.1]")
     assert "### Added\n\n- Shiny thing" in out
-    assert "[Unreleased]: https://github.com/o/r/compare/v0.0.2...HEAD" in out
-    assert "[0.0.2]: https://github.com/o/r/releases/tag/v0.0.2" in out
-    assert out.index("[0.0.2]:") < out.index("[0.0.1]:")
+    assert "[Unreleased]: https://github.com/o/r/compare/v0.0.3...HEAD" in out
+    assert "[0.0.3]: https://github.com/o/r/releases/tag/v0.0.3" in out
+    assert out.index("[0.0.3]:") < out.index("[0.0.1]:")
     assert out.endswith("[0.0.1]: https://github.com/o/r/releases/tag/v0.0.1\n")
-    assert ops.extract_changelog_section(out, "0.0.2") == "### Added\n\n- Shiny thing"
+    assert ops.extract_changelog_section(out, "0.0.3") == "### Added\n\n- Shiny thing"
 
 
 def test_upsert_changelog_replaces_existing_section():
-    first = ops.upsert_changelog(SAMPLE, "0.0.2", "2026-12-25", "### Added\n\n- Old", "o", "r")
-    second = ops.upsert_changelog(first, "0.0.2", "2026-12-26", "### Fixed\n\n- New", "o", "r")
-    assert second.count("## [0.0.2]") == 1
+    first = ops.upsert_changelog(SAMPLE, "0.0.3", "2026-12-25", "### Added\n\n- Old", "o", "r")
+    second = ops.upsert_changelog(first, "0.0.3", "2026-12-26", "### Fixed\n\n- New", "o", "r")
+    assert second.count("## [0.0.3]") == 1
     assert "Old" not in second
-    assert "## [0.0.2] - 2026-12-26" in second
+    assert "## [0.0.3] - 2026-12-26" in second
     assert "### Fixed\n\n- New" in second
-    assert second.count("[0.0.2]: https://github.com/o/r/releases/tag/v0.0.2") == 1
+    assert second.count("[0.0.3]: https://github.com/o/r/releases/tag/v0.0.3") == 1
     assert ops.extract_changelog_section(second, "0.0.1").startswith("First release.")
 
 
@@ -94,7 +94,7 @@ def test_upsert_changelog_empty_and_rejects_empty_notes():
     assert out.startswith("# Changelog")
     assert "## [1.0.0] - 2027-01-01" in out
     with pytest.raises(ops.ReleaseError):
-        ops.upsert_changelog(SAMPLE, "0.0.2", "2026-12-25", "   ", "o", "r")
+        ops.upsert_changelog(SAMPLE, "0.0.3", "2026-12-25", "   ", "o", "r")
 
 
 def test_extract_changelog_section_from_repo():
@@ -108,13 +108,13 @@ def test_compose_release_body_placeholders():
     body = ops.compose_release_body(
         "### Added\n\n- Feature {version} stays literal in the notes",
         "---\n**Download:** `{installer}`\n**Repo:** {repo_url} · {tagline}",
-        version="0.0.2",
+        version="0.0.3",
         owner="o",
         repo="r",
     )
     # placeholders are only expanded in the footer — notes are written verbatim
     assert body.startswith("### Added\n\n- Feature {version} stays literal in the notes")
-    assert "`DevRoom-Setup-0.0.2.exe`" in body
+    assert "`DevRoom-Setup-0.0.3.exe`" in body
     assert "https://github.com/o/r" in body
     assert "MADE IN IRAN! · Created by SoloDev" in body
     assert body.endswith("\n")
@@ -152,8 +152,8 @@ def _make_project(tmp_path: Path) -> Path:
 
 def test_snapshot_project_copies_everything_needed_and_excludes_junk(tmp_path):
     root = _make_project(tmp_path)
-    dest = ops.snapshot_project(root, "0.0.2")
-    assert dest == root / "V0.0.2"
+    dest = ops.snapshot_project(root, "0.0.3")
+    assert dest == root / "V0.0.3"
     copied = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
     assert "main.py" in copied
     assert "app/version.py" in copied
@@ -165,18 +165,18 @@ def test_snapshot_project_copies_everything_needed_and_excludes_junk(tmp_path):
         assert junk not in copied, junk
     # re-snapshotting replaces the folder
     (dest / "stale.txt").write_text("x", encoding="utf-8")
-    ops.snapshot_project(root, "0.0.2")
+    ops.snapshot_project(root, "0.0.3")
     assert not (dest / "stale.txt").exists()
     # a second snapshot must not be nested inside the first one
     dest3 = ops.snapshot_project(root, "0.0.3")
-    assert not (dest3 / "V0.0.2").exists()
+    assert not (dest3 / "V0.0.3").exists()
 
 
 def test_list_snapshots_sorted(tmp_path):
     root = _make_project(tmp_path)
-    ops.snapshot_project(root, "0.0.2")
+    ops.snapshot_project(root, "0.0.3")
     ops.snapshot_project(root, "0.10.0")
-    assert [p.name for p in ops.list_snapshots(root)] == ["V0.10.0", "V0.0.2", "V0.0.1"]
+    assert [p.name for p in ops.list_snapshots(root)] == ["V0.10.0", "V0.0.3", "V0.0.1"]
 
 
 def test_repo_gitignore_ignores_snapshots():
@@ -237,12 +237,12 @@ class _Session:
 def test_client_release_and_topics_calls():
     session = _Session([
         _Resp(404, {"message": "Not Found"}),
-        _Resp(200, [{"id": 5, "tag_name": "v0.0.2", "draft": True}]),
-        _Resp(200, {"id": 5, "html_url": "https://github.com/o/r/releases/tag/v0.0.2"}),
+        _Resp(200, [{"id": 5, "tag_name": "v0.0.3", "draft": True}]),
+        _Resp(200, {"id": 5, "html_url": "https://github.com/o/r/releases/tag/v0.0.3"}),
         _Resp(204),
     ])
     client = GitHubClient("tok", "o", "r", session=session)
-    rel = client.find_release("v0.0.2")
+    rel = client.find_release("v0.0.3")
     assert rel["id"] == 5  # found through the list endpoint (draft releases 404 on /tags)
     updated = client.update_release(5, {"name": "T", "body": "B"})
     assert updated["id"] == 5
@@ -396,7 +396,7 @@ def test_run_release_end_to_end_with_fakes(monkeypatch, tmp_path):
     logs: list[str] = []
     sleeps: list[float] = []
     req = ops.ReleaseRequest(
-        root=root, version="0.0.2", title="DevRoom v0.0.2", notes="### Added\n\n- Silent magic",
+        root=root, version="0.0.3", title="DevRoom v0.0.3", notes="### Added\n\n- Silent magic",
         footer="**Download:** `{installer}`", owner="o", repo="r", token="tok",
         description="new desc", homepage="https://example.invalid", topics="ai-ide, local-llm",
         update_metadata=True, poll_interval=0.01,
@@ -404,24 +404,24 @@ def test_run_release_end_to_end_with_fakes(monkeypatch, tmp_path):
     result = ops.run_release(req, log=logs.append, wait=sleeps.append, client=fake, git_exe="git", today="2026-12-25")
 
     # files updated
-    assert 'APP_VERSION = "0.0.2"' in (root / "app" / "version.py").read_text(encoding="utf-8")
+    assert 'APP_VERSION = "0.0.3"' in (root / "app" / "version.py").read_text(encoding="utf-8")
     cl = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [0.0.2] - 2026-12-25" in cl and "- Silent magic" in cl
+    assert "## [0.0.3] - 2026-12-25" in cl and "- Silent magic" in cl
     # snapshot created and contains the publisher
-    assert (root / "V0.0.2" / "app" / "version.py").is_file()
-    assert (root / "V0.0.2" / "V0.0.2").exists() is False
+    assert (root / "V0.0.3" / "app" / "version.py").is_file()
+    assert (root / "V0.0.3" / "V0.0.3").exists() is False
     # git calls in order
     gits = [" ".join(c[:2]) for c in state["calls"]]
     assert gits.index("add -A") < gits.index("commit -m") < next(i for i, g in enumerate(gits) if g.startswith("push origin")) < gits.index("tag -a")
     # release created by the workflow then patched with our texts
-    assert fake.release["name"] == "DevRoom v0.0.2"
+    assert fake.release["name"] == "DevRoom v0.0.3"
     assert fake.release["body"].startswith("### Added\n\n- Silent magic")
-    assert "`DevRoom-Setup-0.0.2.exe`" in fake.release["body"]
+    assert "`DevRoom-Setup-0.0.3.exe`" in fake.release["body"]
     assert fake.release["make_latest"] == "true" and fake.release["draft"] is False
     assert ("update_repo", {"description": "new desc", "homepage": "https://example.invalid"}) in fake.calls
     assert ("replace_topics", ["ai-ide", "local-llm"]) in fake.calls
-    assert result["tag"] == "v0.0.2" and result["release_url"].endswith("/v0.0.2")
-    assert result["run_id"] == 77 and result["snapshot"].endswith("V0.0.2")
+    assert result["tag"] == "v0.0.3" and result["release_url"].endswith("/v0.0.3")
+    assert result["run_id"] == 77 and result["snapshot"].endswith("V0.0.3")
 
 
 def test_run_release_rejects_existing_tag_without_overwrite(monkeypatch, tmp_path):
@@ -430,8 +430,8 @@ def test_run_release_rejects_existing_tag_without_overwrite(monkeypatch, tmp_pat
     state: dict = {}
     monkeypatch.setattr(ops, "run_cmd", _fake_git_factory(root, state))
     fake = _FakeClient("tok", "o", "r")
-    fake.release = {"id": 5, "tag_name": "v0.0.2", "draft": False, "html_url": "u"}
-    req = ops.ReleaseRequest(root=root, version="0.0.2", title="T", notes="N", owner="o", repo="r", token="tok")
+    fake.release = {"id": 5, "tag_name": "v0.0.3", "draft": False, "html_url": "u"}
+    req = ops.ReleaseRequest(root=root, version="0.0.3", title="T", notes="N", owner="o", repo="r", token="tok")
     with pytest.raises(ops.ReleaseError, match="already exists"):
         ops.run_release(req, client=fake, git_exe="git", wait=lambda s: None)
     assert (root / "app" / "version.py").read_text(encoding="utf-8") == before  # nothing modified
@@ -442,7 +442,7 @@ def test_run_release_validation_errors(monkeypatch, tmp_path):
     state: dict = {}
     monkeypatch.setattr(ops, "run_cmd", _fake_git_factory(root, state))
     fake = _FakeClient("tok", "o", "r")
-    base = dict(root=root, version="0.0.2", title="T", notes="N", owner="o", repo="r", token="tok")
+    base = dict(root=root, version="0.0.3", title="T", notes="N", owner="o", repo="r", token="tok")
     with pytest.raises(ops.ReleaseError, match="notes"):
         ops.run_release(ops.ReleaseRequest(**dict(base, notes="  ")), client=fake, git_exe="git")
     with pytest.raises(ops.ReleaseError, match="token"):
@@ -462,7 +462,7 @@ def test_run_release_reports_failed_workflow(monkeypatch, tmp_path):
             self.run.update({"status": "completed", "conclusion": "failure"})
 
     fake = _FailingClient("tok", "o", "r")
-    req = ops.ReleaseRequest(root=root, version="0.0.2", title="T", notes="N", owner="o", repo="r", token="tok", poll_interval=0.01)
+    req = ops.ReleaseRequest(root=root, version="0.0.3", title="T", notes="N", owner="o", repo="r", token="tok", poll_interval=0.01)
     with pytest.raises(ops.ReleaseError) as info:
         ops.run_release(req, client=fake, git_exe="git", wait=lambda s: None)
     assert "failed" in str(info.value).lower() and "Build DevRoom.exe" in str(info.value)
@@ -475,14 +475,14 @@ def test_run_release_creates_release_when_not_waiting(monkeypatch, tmp_path):
     monkeypatch.setattr(ops, "run_cmd", _fake_git_factory(root, state))
     fake = _FakeClient("tok", "o", "r")
     req = ops.ReleaseRequest(
-        root=root, version="0.0.2", title="DevRoom v0.0.2", notes="N", owner="o", repo="r", token="tok",
+        root=root, version="0.0.3", title="DevRoom v0.0.3", notes="N", owner="o", repo="r", token="tok",
         wait_for_workflow=False, draft=True, prerelease=True,
     )
     result = ops.run_release(req, client=fake, git_exe="git", wait=lambda s: None)
     created = [c for c in fake.calls if c[0] == "create_release"]
     assert len(created) == 1
     payload = created[0][1]
-    assert payload["tag_name"] == "v0.0.2" and payload["draft"] is True and payload["prerelease"] is True
+    assert payload["tag_name"] == "v0.0.3" and payload["draft"] is True and payload["prerelease"] is True
     assert payload["make_latest"] == "false"
     assert result["run_id"] is None
 
@@ -543,7 +543,7 @@ def test_take_offline_requires_accessible_repo():
 def test_release_status_label_and_installer_asset():
     releases = [
         {"id": 3, "tag_name": "v0.0.3-alpha", "draft": True, "prerelease": False, "assets": []},
-        {"id": 2, "tag_name": "v0.0.2-rc", "draft": False, "prerelease": True, "assets": []},
+        {"id": 2, "tag_name": "v0.0.3-rc", "draft": False, "prerelease": True, "assets": []},
         {"id": 1, "tag_name": "v0.0.1", "draft": False, "prerelease": False,
          "assets": [{"name": "DevRoom-Setup-0.0.1.exe"}, {"name": "checksums.txt"}]},
     ]
@@ -555,14 +555,14 @@ def test_release_status_label_and_installer_asset():
 
 def test_client_lists_releases_and_manages_pages():
     session = _Session([
-        _Resp(200, [{"id": 1, "tag_name": "v0.0.1", "draft": False}, {"id": 2, "tag_name": "v0.0.2", "draft": True}]),
+        _Resp(200, [{"id": 1, "tag_name": "v0.0.1", "draft": False}, {"id": 2, "tag_name": "v0.0.3", "draft": True}]),
         _Resp(200, {"url": "https://api.github.com/repos/o/r/pages", "build_type": "legacy", "source": {"branch": "main", "path": "/"}}),
         _Resp(204),
         _Resp(201, {"html_url": "https://o.github.io/r/"}),
     ])
     client = GitHubClient("tok", "o", "r", session=session)
     releases = client.list_releases()
-    assert [r["tag_name"] for r in releases] == ["v0.0.1", "v0.0.2"]
+    assert [r["tag_name"] for r in releases] == ["v0.0.1", "v0.0.3"]
     pages = client.get_pages()
     assert pages["source"]["branch"] == "main"
     client.delete_pages()

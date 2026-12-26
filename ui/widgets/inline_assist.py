@@ -562,6 +562,7 @@ class InlineAssistant(QObject):
         self._ghost_timer.setSingleShot(True)
         self._ghost_timer.setInterval(650)
         self._ghost_timer.timeout.connect(self._request_ghost_suggestion)
+        self.apply_settings()
 
         self._badge = _FloatingSelectionBadge(editor.viewport())
         self._popup = _InlineAIPopup(editor)
@@ -576,6 +577,18 @@ class InlineAssistant(QObject):
         self._client = client
         self._popup.set_client(client)
         if client is None:
+            self._ghost_timer.stop()
+            self._ghost_pending = False
+            self._editor.clear_ghost_text()
+
+    def apply_settings(self) -> None:
+        """Re-read the ghost-text delay from Settings and apply it live."""
+        try:
+            delay = int(get_config().get_int("inline_ghost_delay_ms", 650) or 650)
+        except Exception:  # noqa: BLE001
+            delay = 650
+        self._ghost_timer.setInterval(max(150, min(5000, delay)))
+        if not get_config().get_bool("inline_suggestions", True):
             self._ghost_timer.stop()
             self._ghost_pending = False
             self._editor.clear_ghost_text()

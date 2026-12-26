@@ -61,7 +61,7 @@ from core.project_index import (
 )
 from ui.common.file_icons import file_icon
 from ui.common.icons import make_icon
-from ui.theme_manager import active_theme, active_touch_mode
+from ui.theme_manager import active_touch_mode, is_light_theme
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,23 @@ _KIND_ORDER = {"command": 0, "tab": 1, "file": 2, "symbol": 3}
 
 
 def _colors() -> dict[str, str]:
-    return dict(_LIGHT_COLORS if active_theme() == "light" else _DARK_COLORS)
+    """Command-palette colours derived from the active theme + accent override."""
+    from ui.theme_manager import active_colors
+
+    c = active_colors()
+    return {
+        "bg": c["base"],
+        "surface": c["bg"],
+        "border": c["border"],
+        "text": c["text"],
+        "muted": c["muted"],
+        "selected": c["selection_bg"],
+        "selected_text": c["selection_fg"],
+        "hover": c["surface"],
+        "accent": c["accent"],
+        "badge": c["button"],
+        "shadow": "#000000" if not is_light_theme() else c["dim"],
+    }
 
 
 # ── public data model ────────────────────────────────────────────────────────
@@ -579,7 +595,7 @@ class CommandPalette(QDialog):
             shadow = QGraphicsDropShadowEffect(self.frame)
             shadow.setBlurRadius(38)
             shadow.setOffset(0, 10)
-            shadow.setColor(QColor(0, 0, 0, 150 if active_theme() != "light" else 70))
+            shadow.setColor(QColor(0, 0, 0, 70 if is_light_theme() else 150))
             self.frame.setGraphicsEffect(shadow)
 
         lay = QVBoxLayout(self.frame)

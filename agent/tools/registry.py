@@ -55,9 +55,21 @@ def get_tool_registry() -> ToolRegistry:
     global _registry
     if _registry is None:
         _registry = ToolRegistry()
-        from agent.tools import file_tools, shell_tools, search_tools, code_tools
+        from agent.tools import (
+            code_tools,
+            file_tools,
+            git_tools,
+            project_tools,
+            search_tools,
+            shell_tools,
+            time_tools,
+        )
+
         file_tools.register_all(_registry)
         shell_tools.register_all(_registry)
+        project_tools.register_all(_registry)
         search_tools.register_all(_registry)
         code_tools.register_all(_registry)
+        git_tools.register_all(_registry)
+        time_tools.register_all(_registry)
     return _registry

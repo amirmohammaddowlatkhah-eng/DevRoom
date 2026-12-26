@@ -6,7 +6,7 @@ from datetime import date
 from PySide6.QtWidgets import QWidget
 
 from core.project_management import Task, is_overdue, parse_due_date
-from ui.theme_manager import active_theme
+from ui.theme_manager import is_light_theme
 
 _DARK: dict[str, str] = {
     "window": "#181926",
@@ -82,7 +82,7 @@ _PRIORITY_COLOR_KEYS: dict[str, str] = {
 
 def pm_colors() -> dict[str, str]:
     """Return the colour palette matching the active DevRoom theme."""
-    return dict(_LIGHT if active_theme() == "light" else _DARK)
+    return dict(_LIGHT if is_light_theme() else _DARK)
 
 
 def status_color(status: str) -> str:

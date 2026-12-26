@@ -26,17 +26,17 @@ from app.updater.downloader import download_file, fetch_checksums, sha256_file  
 @pytest.mark.parametrize(
     "remote,current,expected",
     [
-        ("0.0.2", "0.0.1", True),
+        ("0.0.3", "0.0.1", True),
         ("v0.1.0", "0.0.9", True),
         ("1.0.0", "0.9.9", True),
         ("0.0.1", "0.0.1", False),
         ("0.0.0", "0.0.1", False),
         ("0.0.10", "0.0.9", True),
-        ("0.0.2", "0.0.2-beta", True),
-        ("0.0.2-beta", "0.0.2", False),
-        ("0.0.2-beta", "0.0.2-beta", False),
+        ("0.0.3", "0.0.3-beta", True),
+        ("0.0.3-beta", "0.0.3", False),
+        ("0.0.3-beta", "0.0.3-beta", False),
         ("nonsense", "0.0.1", False),
-        ("0.0.2", "nonsense", False),
+        ("0.0.3", "nonsense", False),
     ],
 )
 def test_is_newer(remote, current, expected):
@@ -77,7 +77,7 @@ def local_server(tmp_path):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             if self.path == "/checksums.txt":
-                body = f"{digest}  DevRoom-Setup-0.0.2.exe\n".encode()
+                body = f"{digest}  DevRoom-Setup-0.0.3.exe\n".encode()
             elif self.path == "/installer.exe":
                 body = payload
             else:
@@ -105,10 +105,10 @@ def local_server(tmp_path):
 def test_fetch_checksums_and_download(local_server, tmp_path):
     base, digest, payload = local_server
     checksums = fetch_checksums(base + "/checksums.txt")
-    assert checksums["DevRoom-Setup-0.0.2.exe"] == digest
+    assert checksums["DevRoom-Setup-0.0.3.exe"] == digest
 
     progress: list[tuple[int, int]] = []
-    dest = tmp_path / "DevRoom-Setup-0.0.2.exe"
+    dest = tmp_path / "DevRoom-Setup-0.0.3.exe"
     download_file(base + "/installer.exe", dest, digest, progress=lambda d, t: progress.append((d, t)))
     assert dest.read_bytes() == payload
     assert sha256_file(dest) == digest
@@ -139,9 +139,9 @@ class _FakeResponse:
 def _release_payload(tag, draft=False, prerelease=False, with_checksums=True):
     assets = [
         {
-            "name": "DevRoom-Setup-0.0.2.exe",
+            "name": "DevRoom-Setup-0.0.3.exe",
             "size": 1234,
-            "browser_download_url": "https://example.invalid/DevRoom-Setup-0.0.2.exe",
+            "browser_download_url": "https://example.invalid/DevRoom-Setup-0.0.3.exe",
         }
     ]
     if with_checksums:
@@ -170,13 +170,13 @@ class _FakeSession:
 
 def test_fetch_latest_release_update(monkeypatch):
     monkeypatch.setattr(checker, "APP_VERSION", "0.0.1")
-    resp = _FakeResponse(200, _release_payload("v0.0.2"), {"ETag": 'W/"abc"'})
+    resp = _FakeResponse(200, _release_payload("v0.0.3"), {"ETag": 'W/"abc"'})
     session = _FakeSession(resp)
     monkeypatch.setattr(checker, "_session", lambda: session)
     result = checker.fetch_latest_release(etag='W/"old"')
     assert result.status == "update"
-    assert result.release.version == "0.0.2"
-    assert result.release.installer_name == "DevRoom-Setup-0.0.2.exe"
+    assert result.release.version == "0.0.3"
+    assert result.release.installer_name == "DevRoom-Setup-0.0.3.exe"
     assert result.release.checksums_url is not None
     assert result.release.notes.startswith("## Changes")
     assert result.etag == 'W/"abc"'
@@ -195,10 +195,10 @@ def test_fetch_latest_release_latest_and_unexpected_304(monkeypatch):
     assert result.status == "error"
     assert result.http_status == 304
 
-    monkeypatch.setattr(checker, "_session", lambda: _FakeSession(_FakeResponse(200, _release_payload("v0.0.2", draft=True))))
+    monkeypatch.setattr(checker, "_session", lambda: _FakeSession(_FakeResponse(200, _release_payload("v0.0.3", draft=True))))
     assert checker.fetch_latest_release().status == "latest"
 
-    monkeypatch.setattr(checker, "_session", lambda: _FakeSession(_FakeResponse(200, _release_payload("v0.0.2", prerelease=True))))
+    monkeypatch.setattr(checker, "_session", lambda: _FakeSession(_FakeResponse(200, _release_payload("v0.0.3", prerelease=True))))
     assert checker.fetch_latest_release().status == "latest"
 
 
@@ -224,11 +224,11 @@ def test_stage_reconcile_and_apply(monkeypatch, tmp_path, local_server):
     monkeypatch.setattr(controller, "APP_VERSION", "0.0.1")
 
     release = checker.ReleaseInfo(
-        version="0.0.2",
-        tag="v0.0.2",
+        version="0.0.3",
+        tag="v0.0.3",
         notes="## What's new\n- Shiny",
         page_url="https://example.invalid/release",
-        installer_name="DevRoom-Setup-0.0.2.exe",
+        installer_name="DevRoom-Setup-0.0.3.exe",
         installer_url=base + "/installer.exe",
         installer_size=len(payload),
         checksums_url=base + "/checksums.txt",
@@ -237,7 +237,7 @@ def test_stage_reconcile_and_apply(monkeypatch, tmp_path, local_server):
     assert pending is not None
     installer = Path(pending["installer"])
     assert installer.is_file() and sha256_file(installer) == digest
-    assert state_mod.load_state()["pending"]["version"] == "0.0.2"
+    assert state_mod.load_state()["pending"]["version"] == "0.0.3"
     assert controller.pending_update() is not None
 
     # Refuses releases without checksums / installer.
@@ -256,14 +256,14 @@ def test_stage_reconcile_and_apply(monkeypatch, tmp_path, local_server):
     assert spawned["installer"] == installer
     st = state_mod.load_state()
     assert st["pending"] is None
-    assert st["whats_new"]["version"] == "0.0.2"
+    assert st["whats_new"]["version"] == "0.0.3"
     assert "Shiny" in st["whats_new"]["notes"]
     assert controller.pending_update() is None
 
-    # New version starts (APP_VERSION patched to 0.0.2) → reconcile keeps notes.
-    monkeypatch.setattr(controller, "APP_VERSION", "0.0.2")
+    # New version starts (APP_VERSION patched to 0.0.3) → reconcile keeps notes.
+    monkeypatch.setattr(controller, "APP_VERSION", "0.0.3")
     st2 = controller.reconcile_state()
-    assert st2["whats_new"]["version"] == "0.0.2"
+    assert st2["whats_new"]["version"] == "0.0.3"
 
 
 def test_reconcile_clears_stale_pending(monkeypatch, tmp_path):

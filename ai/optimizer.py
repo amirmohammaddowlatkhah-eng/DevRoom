@@ -1953,16 +1953,16 @@ def auto_tune(
 
 def summarize_auto_tune(params: LlamaParams, hw: HardwareProfile) -> str:
     """Human-readable one-line description of the auto-tuned settings."""
-    tuning = getattr(hw, "tuning_gpus", None)
-    primary = tuning[0] if tuning else (hw.primary_gpu if getattr(hw, "gpus", None) else None)
+    tuning = list(getattr(hw, "tuning_gpus", None) or [])
+    primary = tuning[0] if tuning else None
     if primary is not None:
         if primary.free_vram_gb > 0:
             vram_txt = f"{primary.vram_gb:.1f} GB VRAM, {primary.free_vram_gb:.1f} GB free"
         else:
             vram_txt = f"{primary.vram_gb:.1f} GB VRAM"
         target = f"{primary.name} ({vram_txt}"
-        if len(hw.gpus) > 1:
-            target += f", {len(hw.gpus)} GPUs"
+        if len(tuning) > 1:
+            target += f", {len(tuning)} GPUs"
         target += ")"
     else:
         target = f"CPU / {hw.total_ram_gb:.1f} GB RAM"

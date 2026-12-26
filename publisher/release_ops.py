@@ -45,12 +45,12 @@ def normalize_version_input(value: str) -> str:
     """Validate ``value`` as ``MAJOR.MINOR.PATCH`` (an optional leading ``v`` is stripped)."""
     version = str(value or "").strip().lstrip("vV")
     if not _VERSION_RE.match(version):
-        raise ReleaseError(f"Invalid version '{value}'. Use MAJOR.MINOR.PATCH, for example 0.0.2.")
+        raise ReleaseError(f"Invalid version '{value}'. Use MAJOR.MINOR.PATCH, for example 0.0.3.")
     return version
 
 
 def next_patch(version: str) -> str:
-    """``0.0.1`` → ``0.0.2``."""
+    """``1.2.3`` → ``1.2.4``."""
     major, minor, patch = (int(p) for p in normalize_version_input(version).split("."))
     return f"{major}.{minor}.{patch + 1}"
 

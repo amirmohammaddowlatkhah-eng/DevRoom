@@ -20,6 +20,7 @@ from typing import Optional
 import requests
 
 from ai.hardware import HardwareProfile
+from ai.load_progress import get_load_tracker
 from ai.optimizer import (
     AUTO_HARDWARE_FIELDS,
     LlamaParams,
@@ -44,6 +45,49 @@ logger = logging.getLogger(__name__)
 
 class ServerError(RuntimeError):
     """Raised when llama-server cannot be started or dies."""
+
+
+class _LogTail:
+    """Incrementally read complete new lines appended to llama-server's log."""
+
+    def __init__(self, path: Optional[Path]) -> None:
+        self._path = path
+        self._offset = 0
+        self._buffer = b""
+
+    def poll(self) -> list[str]:
+        if not self._path:
+            return []
+        try:
+            with open(self._path, "rb") as fh:
+                fh.seek(self._offset)
+                data = fh.read()
+        except OSError:
+            return []
+        if not data:
+            return []
+        self._offset += len(data)
+        self._buffer += data
+        parts = self._buffer.split(b"\n")
+        self._buffer = parts.pop()
+        return [ln.decode("utf-8", errors="replace").rstrip("\r") for ln in parts]
+
+    def flush(self) -> list[str]:
+        lines: list[str] = []
+        if self._path:
+            try:
+                with open(self._path, "rb") as fh:
+                    fh.seek(self._offset)
+                    data = fh.read()
+                if data:
+                    self._offset += len(data)
+                    self._buffer += data
+            except OSError:
+                pass
+        if self._buffer:
+            lines.append(self._buffer.decode("utf-8", errors="replace").rstrip("\r\n"))
+            self._buffer = b""
+        return [ln for ln in lines if ln.strip()]
 
 
 def _port_is_free(port: int) -> bool:
@@ -382,91 +426,144 @@ class LlamaServer:
                 "Please reinstall DevRoom or add the binaries."
             )
 
-        if use_configured_port and params.port and params.port > 0:
-            if not _port_is_free(params.port):
-                raise ServerError(f"Configured port {params.port} is already in use.")
-            port = params.port
-        else:
-            port = _find_free_port(*DEFAULT_PORT_RANGE)
-
-        # Normalize defaults used by the CLI builder / health-check.
-        if params.n_threads <= 0:
-            try:
-                params.n_threads = int(hw.recommended_threads)
-            except Exception:  # noqa: BLE001
-                params.n_threads = max(1, hw.cpu_cores - 1)
-
-        cmd = [str(exe)] + params.to_cli_args(model)
-        if not (use_configured_port and params.port and params.port > 0):
-            cmd += ["--port", str(port)]
-        if not params.host.strip():
-            # Bind on all interfaces so the host can explicitly share its local
-            # model with LAN team members (access is only announced when the
-            # host turns sharing on in the AI panel).
-            cmd += ["--host", "0.0.0.0"]
-
-        self._last_command = list(cmd)
-        logger.info("Starting llama-server (%s): %s", backend.value, subprocess.list2cmdline(cmd))
-
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = subprocess.CREATE_NO_WINDOW
-
-        self._open_server_log()
-        stdout_target = self._log_handle if self._log_handle is not None else subprocess.DEVNULL
-        stderr_target = subprocess.STDOUT if self._log_handle is not None else subprocess.DEVNULL
+        tracker = get_load_tracker()
+        try:
+            # Report the exact settings and backend this attempt really uses.
+            tracker.begin(
+                model,
+                params,
+                hw,
+                backend=backend,
+                attempt=self._attempt_count,
+                fallback=self._attempt_count > 1,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not start live load progress tracking", exc_info=True)
 
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=stdout_target,
-                stderr=stderr_target,
-                creationflags=creationflags,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._close_server_log()
-            raise ServerError(f"Failed to launch llama-server: {exc}") from exc
+            if use_configured_port and params.port and params.port > 0:
+                if not _port_is_free(params.port):
+                    raise ServerError(f"Configured port {params.port} is already in use.")
+                port = params.port
+            else:
+                port = _find_free_port(*DEFAULT_PORT_RANGE)
 
-        self._proc = proc
-        self._port = port
-        self._model_path = model
-        self._backend = backend
-        self._params = params
+            # Normalize defaults used by the CLI builder / health-check.
+            if params.n_threads <= 0:
+                try:
+                    params.n_threads = int(hw.recommended_threads)
+                except Exception:  # noqa: BLE001
+                    params.n_threads = max(1, hw.cpu_cores - 1)
 
-        self._wait_until_healthy()
+            cmd = [str(exe)] + params.to_cli_args(model)
+            if not (use_configured_port and params.port and params.port > 0):
+                cmd += ["--port", str(port)]
+            if not params.host.strip():
+                # Bind on all interfaces so the host can explicitly share its local
+                # model with LAN team members (access is only announced when the
+                # host turns sharing on in the AI panel).
+                cmd += ["--host", "0.0.0.0"]
+
+            self._last_command = list(cmd)
+            logger.info("Starting llama-server (%s): %s", backend.value, subprocess.list2cmdline(cmd))
+
+            creationflags = 0
+            if os.name == "nt":
+                creationflags = subprocess.CREATE_NO_WINDOW
+
+            self._open_server_log()
+            stdout_target = self._log_handle if self._log_handle is not None else subprocess.DEVNULL
+            stderr_target = subprocess.STDOUT if self._log_handle is not None else subprocess.DEVNULL
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=stdout_target,
+                    stderr=stderr_target,
+                    creationflags=creationflags,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._close_server_log()
+                raise ServerError(f"Failed to launch llama-server: {exc}") from exc
+
+            self._proc = proc
+            self._port = port
+            self._model_path = model
+            self._backend = backend
+            self._params = params
+
+            self._wait_until_healthy()
+        except ServerError as exc:
+            try:
+                tracker.fail(str(exc))
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
     def _wait_until_healthy(self) -> None:
         if not self._port:
             raise ServerError("Internal error: no port assigned.")
         deadline = time.time() + SERVER_START_TIMEOUT
         url = f"http://127.0.0.1:{self._port}/health"
+        tracker = get_load_tracker()
+        tail = _LogTail(self._log_path)
+
+        def pump(flush: bool = False) -> None:
+            lines = tail.poll()
+            if flush:
+                lines.extend(tail.flush())
+            for ln in lines:
+                try:
+                    tracker.feed_log_line(ln)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Could not parse live load log line", exc_info=True)
 
         while time.time() < deadline:
+            pump()
             if self._proc and self._proc.poll() is not None:
+                pump(flush=True)
                 code = self._proc.returncode
-                tail = self._read_log_tail()
+                tail_text = self._read_log_tail()
                 self._cleanup_after_crash()
                 msg = f"llama-server exited early (code {code})."
-                if tail:
-                    msg += f"\n\nllama-server output:\n{tail}"
+                if tail_text:
+                    msg += f"\n\nllama-server output:\n{tail_text}"
+                try:
+                    tracker.fail(msg)
+                except Exception:  # noqa: BLE001
+                    pass
                 raise ServerError(msg)
             try:
                 r = requests.get(url, timeout=1)
                 if r.status_code == 200:
+                    pump(flush=True)
                     logger.info("llama-server is healthy on port %s", self._port)
+                    try:
+                        tracker.finish(self._port)
+                    except Exception:  # noqa: BLE001
+                        pass
                     return
             except requests.RequestException:
                 pass
+            try:
+                tracker.heartbeat()
+            except Exception:  # noqa: BLE001
+                pass
             time.sleep(SERVER_HEALTH_POLL)
 
+        pump(flush=True)
         tail = self._read_log_tail()
-        self.stop()
         msg = (
             "llama-server did not become healthy in time. "
             "The model may be too large for this hardware."
         )
         if tail:
             msg += f"\n\nllama-server output:\n{tail}"
+        try:
+            tracker.fail(msg)
+        except Exception:  # noqa: BLE001
+            pass
+        self.stop()
         raise ServerError(msg)
 
     def _cleanup_after_crash(self) -> None:
@@ -483,6 +580,11 @@ class LlamaServer:
         """Stop the server gracefully."""
         if self._proc is None:
             self._close_server_log()
+            try:
+                if get_load_tracker().is_active:
+                    get_load_tracker().cancel("Stopped by user")
+            except Exception:  # noqa: BLE001
+                pass
             return
         try:
             self._proc.terminate()

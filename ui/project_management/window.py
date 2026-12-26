@@ -854,6 +854,14 @@ class ProjectManagerWindow(QDialog):
         try:
             self._refresh_workspace_badge()
             self._ensure_selection()
+            # Keep the live selection reachable by the agent scope resolver even
+            # before the next window-state save.
+            if self._config is not None:
+                try:
+                    if self._config.get("pm_selected_project") != self._current_project_id:
+                        self._config.set("pm_selected_project", self._current_project_id, save=False)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Could not sync pm_selected_project", exc_info=True)
             self._refresh_sidebar()
             project = self._current_project()
             if project is None:

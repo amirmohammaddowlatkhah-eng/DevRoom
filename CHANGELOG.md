@@ -12,13 +12,28 @@ Release body, and the updater reads it from there).
 
 _Nothing yet — new features and fixes for the next release go here._
 
-## [0.0.2] - 2026-12-25
+## [0.0.3] - 2026-12-26
+
+### Added
+
+- **UI appearance studio (Settings → UI)**: pick a theme from the gallery with live preview (including cancel and restoring defaults), and customize accent color, interface density, corner radius and global UI font size. Editor colors, popups and the AI assistant panel now follow the selected theme.
+- **More settings wired into the app**: inline ghost-text delay, backup retention (days, total MB and per-file MB), web search result count / fetch length limit / request timeout, editor options (tab size, word wrap, auto-indent, auto-close pairs, trim trailing whitespace, auto-save and interval, diagnostics), terminal options (font family/size, scrollback, shell, follow workspace) and web search engine.
+- **Much more capable AI agent**: new and extended tools for files (`create_file`, `apply_edit`, `edit_file_lines`, `read_file_lines`, `move_path`, `copy_path`, `delete_file`, `make_dir`, `diff_files`, `replace_in_files`, `get_file_info`), project exploration (`find_files`, `search_code` with regex/glob/context lines, `get_project_tree`, `analyze_project`, `get_environment_info`), code (`analyze_code`, `list_symbols`, `find_symbol`, `check_syntax`, `run_tests`, `debug_run`), git (`git_status`, `git_diff`, `git_log`, `git_show`), time (`get_current_time`, `calculate_time`) and web (`web_search` with automatic fallback across free search providers, and `web_fetch`).
+- **Live token usage meter in the AI assistant panel**: shows used / total context tokens on a slim progress bar (read from the server's usage data or estimated when the server omits it) and resets when you start a new chat.
+- **Live model-load progress in the Model Manager**: while a GGUF model is loading, see the live progress bar plus the model's real total size, GPU/CPU offload, loading phase and notes (with automatic fallback attempts if the first load fails).
+- **Automatic context compaction**: when the conversation approaches the context limit or the server reports a context overflow, the agent summarizes the work into a saved checkpoint and continues from it instead of failing.
 
 ### Fixed
 
 - **Running a Python file no longer opens DevRoom again**: in the packaged Windows build, **Run Current File** and `python <file>` in the integrated terminal (as well as the agent's `debug_run` tool) now launch a real Python interpreter instead of `DevRoom.exe`, which previously opened a second DevRoom window. DevRoom now finds Python through the `DEVROOM_PYTHON` environment variable, `PATH`, the Windows `py` launcher or common Python install folders, while ignoring the Microsoft Store `WindowsApps` stub.
 - **Automatic update checks no longer get stuck on a stale GitHub cache**: DevRoom now fetches `/releases/latest` unconditionally instead of sending the previously saved ETag. GitHub could return `304 Not Modified` for an old ETag after a new release was published, which made the Updates tab keep saying the app was already on the latest version.
 - **Silent auto-update now actually installs the downloaded update**: the background update helper was started with a Windows flag combination (`DETACHED_PROCESS`) that made PowerShell exit immediately without running the install script, so the new installer was downloaded and verified but never applied. The helper now starts correctly and installs the update when DevRoom closes.
+
+### Changed
+
+- **The agent always stays inside the open project**: relative paths resolve against the project root, every tool rejects paths outside it, and shell commands run inside the project directory.
+- **The agent loop no longer stops at the old 30-step limit**; it keeps working until the task is finished or cancelled.
+- **Smarter hardware detection and auto-tune**: WMIC output is parsed by column name instead of position, machines with only an integrated GPU are recommended the CPU backend (`ngl 0`), and auto-tune only targets usable GPUs.
 
 ## [0.0.1] - 2026-12-24
 
@@ -38,6 +53,6 @@ First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · C
 - **Silent auto-update**: DevRoom checks GitHub Releases on startup, downloads the latest installer in the background, verifies its SHA-256 checksum and installs it silently when the app closes (per-user install, no UAC prompt). The release notes are shown once on the first launch of the new version.
 - **Open source**: licensed under GPL-3.0-or-later, free forever — no rebranding, no selling, no closed-source copies (see `NOTICE`).
 
-[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.2...HEAD
-[0.0.2]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.2
+[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.3...HEAD
+[0.0.3]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.3
 [0.0.1]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.1

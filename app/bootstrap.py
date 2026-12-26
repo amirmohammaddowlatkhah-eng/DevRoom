@@ -128,7 +128,15 @@ def bootstrap() -> int:
     from ui.theme_manager import apply_theme
 
     cfg = get_config()
-    apply_theme(app, cfg.get("theme", "dark"), touch=cfg.get_bool("touch_mode"))
+    apply_theme(
+        app,
+        cfg.get("theme", "dark"),
+        touch=cfg.get_bool("touch_mode"),
+        accent=cfg.get("ui_accent", ""),
+        density=cfg.get("ui_density", "comfortable"),
+        radius=cfg.get_int("ui_radius", 6),
+        ui_font_size=cfg.get_int("ui_font_size", 13),
+    )
 
     # 6. Explorer "Open with" registration (Windows HKCU).  This only offers
     #    DevRoom in the Open-with list; becoming the default handler is an
