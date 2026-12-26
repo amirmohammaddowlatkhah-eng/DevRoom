@@ -24,7 +24,11 @@ UPDATES_DIR: Path = USER_DATA_ROOT / "updates"
 INSTALL_LOG: Path = LOGS_DIR / "updater-install.log"
 
 _CREATE_NO_WINDOW = 0x08000000
-_DETACHED_PROCESS = 0x00000008
+# NOTE: DETACHED_PROCESS (0x8) must NOT be combined with CREATE_NO_WINDOW:
+# on Windows the helper process then exits immediately without running the
+# script, so the staged update was never installed.  CREATE_NO_WINDOW alone
+# (plus a new process group so it survives the parent's exit) works.
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 _HELPER_PS1 = r"""param(
     [int]$ProcessId,
@@ -42,7 +46,7 @@ while ((Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) -and ((Get-Dat
 Start-Sleep -Milliseconds 900
 
 # 2. Silent per-user install (no UAC, no wizard, no restart prompt).
-$args = @(
+$installArgs = @(
     '/VERYSILENT',
     '/SUPPRESSMSGBOXES',
     '/NORESTART',
@@ -51,7 +55,7 @@ $args = @(
     ('/LOG=' + $Log)
 )
 try {
-    Start-Process -FilePath $Installer -ArgumentList $args -Wait
+    Start-Process -FilePath $Installer -ArgumentList $installArgs -Wait
 } catch { }
 
 # 3. Start the updated DevRoom again (first existing candidate wins).
@@ -147,7 +151,7 @@ def spawn_apply_update(
         ]
         subprocess.Popen(
             cmd,
-            creationflags=_CREATE_NO_WINDOW | _DETACHED_PROCESS,
+            creationflags=_CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
             close_fds=True,
             cwd=str(updates_dir()),
         )
