@@ -100,19 +100,26 @@ def _pick_installer(assets: list[dict], version: str) -> tuple[Optional[dict], O
 def fetch_latest_release(etag: Optional[str] = None, timeout: float = 10.0) -> CheckResponse:
     """Fetch ``/releases/latest`` and decide whether an update is available.
 
-    Uses a conditional request when ``etag`` is known: a ``304 Not Modified``
-    answer does not count against GitHub's unauthenticated rate limit.
+    The request is always unconditional.  GitHub's ETag for this endpoint has
+    been observed to stay the same after a new release is published, so a
+    conditional request with an old cached ETag gets ``304 Not Modified`` even
+    though ``/releases/latest`` now points at a newer version.  ``etag`` is
+    kept only for API compatibility; it is never sent as ``If-None-Match``.
     """
-    headers = {"If-None-Match": etag} if etag else None
     try:
         session = _session()
-        response = session.get(GITHUB_LATEST_API, headers=headers, timeout=timeout)
+        response = session.get(GITHUB_LATEST_API, headers=None, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 — network errors are expected (offline)
         log.info("Update check skipped (network error): %s", exc)
         return CheckResponse(status="error", error=str(exc))
 
     if response.status_code == 304:
-        return CheckResponse(status="not_modified", etag=etag, http_status=304)
+        # Should not happen for an unconditional request; never report a stale
+        # cache as "up to date".
+        log.warning("Update check got an unexpected HTTP 304.")
+        return CheckResponse(
+            status="error", http_status=304, error="Unexpected HTTP 304 Not Modified"
+        )
     if response.status_code == 404:
         # No published release yet — treat as "up to date".
         return CheckResponse(status="latest", http_status=404)

@@ -30,5 +30,10 @@ First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · C
 - **Silent auto-update**: DevRoom checks GitHub Releases on startup, downloads the latest installer in the background, verifies its SHA-256 checksum and installs it silently when the app closes (per-user install, no UAC prompt). The release notes are shown once on the first launch of the new version.
 - **Open source**: licensed under GPL-3.0-or-later, free forever — no rebranding, no selling, no closed-source copies (see `NOTICE`).
 
+### Fixed
+
+- **Automatic update checks no longer get stuck on a stale GitHub cache**: DevRoom now fetches `/releases/latest` unconditionally instead of sending the previously saved ETag, so a newly published release is always detected.
+- **Silent auto-update now actually installs the downloaded update**: the background update helper was started with a Windows flag combination (`DETACHED_PROCESS`) that made PowerShell exit immediately without running the install script, so the new installer was downloaded and verified but never applied. The helper now starts correctly and installs the update when DevRoom closes.
+
 [Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.1...HEAD
 [0.0.1]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.1

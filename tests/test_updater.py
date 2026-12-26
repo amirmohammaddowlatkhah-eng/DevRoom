@@ -169,8 +169,10 @@ class _FakeSession:
 
 
 def test_fetch_latest_release_update(monkeypatch):
+    monkeypatch.setattr(checker, "APP_VERSION", "0.0.1")
     resp = _FakeResponse(200, _release_payload("v0.0.2"), {"ETag": 'W/"abc"'})
-    monkeypatch.setattr(checker, "_session", lambda: _FakeSession(resp))
+    session = _FakeSession(resp)
+    monkeypatch.setattr(checker, "_session", lambda: session)
     result = checker.fetch_latest_release(etag='W/"old"')
     assert result.status == "update"
     assert result.release.version == "0.0.2"
@@ -178,15 +180,20 @@ def test_fetch_latest_release_update(monkeypatch):
     assert result.release.checksums_url is not None
     assert result.release.notes.startswith("## Changes")
     assert result.etag == 'W/"abc"'
+    # Never send a conditional header: a stale ETag produced false 304s on GitHub.
+    assert all("If-None-Match" not in (headers or {}) for _url, headers in session.calls)
 
 
-def test_fetch_latest_release_latest_and_304(monkeypatch):
+def test_fetch_latest_release_latest_and_unexpected_304(monkeypatch):
     resp = _FakeResponse(200, _release_payload("v0.0.1"))
     monkeypatch.setattr(checker, "_session", lambda: _FakeSession(resp))
     assert checker.fetch_latest_release().status == "latest"
 
+    # An unexpected 304 is treated as an error, never as "up to date".
     monkeypatch.setattr(checker, "_session", lambda: _FakeSession(_FakeResponse(304)))
-    assert checker.fetch_latest_release(etag='W/"x"').status == "not_modified"
+    result = checker.fetch_latest_release(etag='W/"x"')
+    assert result.status == "error"
+    assert result.http_status == 304
 
     monkeypatch.setattr(checker, "_session", lambda: _FakeSession(_FakeResponse(200, _release_payload("v0.0.2", draft=True))))
     assert checker.fetch_latest_release().status == "latest"
@@ -214,6 +221,7 @@ def test_stage_reconcile_and_apply(monkeypatch, tmp_path, local_server):
     updates = tmp_path / "updates"
     monkeypatch.setattr(state_mod, "STATE_FILE", tmp_path / "updater_state.json")
     monkeypatch.setattr(controller, "updates_dir", lambda: updates)
+    monkeypatch.setattr(controller, "APP_VERSION", "0.0.1")
 
     release = checker.ReleaseInfo(
         version="0.0.2",
