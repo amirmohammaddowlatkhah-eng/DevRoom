@@ -136,6 +136,22 @@ def test_trigger_is_below_usable_budget_and_configurable_by_window():
         assert 0 < trigger < usable < window
 
 
+def test_can_compact_prompt_requires_room_beyond_fixed_prompt():
+    big_system = "SYSTEM " * 1200
+    assert compaction.can_compact_prompt(big_system, None, 1024) is False
+    assert compaction.can_compact_prompt(big_system, None, 1024, reactive=True) is False
+    # When the fixed prompt cannot go below the proactive trigger but still
+    # fits the context window, reactive compaction after an overflow is allowed.
+    assert compaction.can_compact_prompt(big_system, None, 4096) is False
+    assert compaction.can_compact_prompt(big_system, None, 4096, reactive=True) is True
+    # A normal tiny prompt still has plenty of room in the same window.
+    assert compaction.can_compact_prompt("system", None, 1024) is True
+    assert compaction.can_compact_prompt("system", None, 1024, reactive=True) is True
+    # Tool schemas count toward the fixed prompt too.
+    huge_tools = [{"type": "function", "function": {"name": f"t{i}", "description": "d " * 800}} for i in range(4)]
+    assert compaction.can_compact_prompt("system", huge_tools, 4096) is False
+
+
 def test_should_compact_uses_estimate_and_threshold():
     window = 8192
     trigger = compaction.compaction_trigger_tokens(window)
@@ -329,6 +345,57 @@ def test_compact_conversation_cancelled_produces_no_checkpoint(tmp_path):
 
 
 # ── AgentLoop integration ───────────────────────────────────────────────
+def test_agent_loop_skips_compaction_when_fixed_prompt_fills_tiny_context(monkeypatch, tmp_path):
+    _patch_loop(monkeypatch)
+    monkeypatch.setattr(loop_mod, "build_system_prompt", lambda _mode: "SYSTEM " * 1200)
+    client = _CompactionFakeClient(context_size=1024, final="سلام! چطور می‌تونم کمک کنم؟")
+    statuses: list[str] = []
+    resets: list[dict] = []
+
+    loop = loop_mod.AgentLoop(
+        client,
+        on_status=statuses.append,
+        on_context_reset=resets.append,
+        session_id="conv-tiny",
+        checkpoint_dir=tmp_path,
+    )
+    reply = loop.run("سلام")
+
+    # A greeting must not trigger a doomed compaction every single message.
+    assert "سلام" in reply
+    assert [c["kind"] for c in client.calls] == ["normal"]
+    assert "Compacting..." not in statuses
+    assert resets == []
+    assert not list(tmp_path.glob("*.md"))
+
+
+def test_agent_loop_does_not_reactive_compact_when_context_cannot_fit_fixed_prompt(
+    monkeypatch, tmp_path
+):
+    _patch_loop(monkeypatch)
+    monkeypatch.setattr(loop_mod, "build_system_prompt", lambda _mode: "SYSTEM " * 1200)
+    client = _CompactionFakeClient(context_size=1024, overflow_first=True)
+    statuses: list[str] = []
+    resets: list[dict] = []
+
+    loop = loop_mod.AgentLoop(
+        client,
+        on_status=statuses.append,
+        on_context_reset=resets.append,
+        session_id="conv-tiny-overflow",
+        checkpoint_dir=tmp_path,
+    )
+    reply = loop.run("hello")
+
+    # Compaction cannot shrink the fixed prompt, so report the model error
+    # directly instead of summarizing and overflowing again forever.
+    assert "Model error" in reply
+    assert [c["kind"] for c in client.calls] == ["normal"]
+    assert "Compacting..." not in statuses
+    assert resets == []
+    assert not list(tmp_path.glob("*.md"))
+
+
 def test_agent_loop_compacts_wipes_context_and_continues(monkeypatch, tmp_path):
     huge_result = {"ok": True, "output": "TOOL_OUTPUT_MARKER " * 400}
     _patch_loop(monkeypatch, tool_result=huge_result)

@@ -151,6 +151,9 @@ def clip_text_to_tokens(
 
 
 # ── context budget ──────────────────────────────────────────────────────
+MIN_CHECKPOINT_TOKENS = 64
+
+
 def resolve_context_window(client: Any = None, config: Any = None) -> int:
     """Return the real context window of the active model, with fallbacks."""
     if client is not None:
@@ -199,9 +202,55 @@ def usable_prompt_tokens(context_window: int, max_tokens: int = DEFAULT_RESPONSE
     return max(64, n - reserve - safety)
 
 
+def hard_prompt_limit_tokens(context_window: int) -> int:
+    """Largest prompt that can still fit after an overflow, keeping a small margin."""
+    n = max(1024, int(context_window))
+    safety = max(64, int(n * SAFETY_RATIO))
+    return max(64, n - safety)
+
+
 def compaction_trigger_tokens(context_window: int, max_tokens: int = DEFAULT_RESPONSE_TOKENS) -> int:
     usable = usable_prompt_tokens(context_window, max_tokens)
     return max(64, int(usable * COMPACT_TRIGGER_RATIO))
+
+
+def minimal_prompt_tokens(system: str, tools: Optional[list[dict]] = None) -> int:
+    """Estimate the fixed prompt that survives every compaction.
+
+    The system prompt, tool schemas and the empty continuation wrapper are
+    always sent again after the context is wiped, so compacting can only help
+    when they leave room for the conversation and a short continuation brief.
+    """
+    return estimate_prompt_tokens(
+        [
+            {"role": "system", "content": system or ""},
+            {"role": "user", "content": build_continuation_prompt("")},
+        ],
+        tools or None,
+    )
+
+
+def can_compact_prompt(
+    system: str,
+    tools: Optional[list[dict]] = None,
+    context_window: int = 8192,
+    *,
+    max_tokens: int = DEFAULT_RESPONSE_TOKENS,
+    reactive: bool = False,
+) -> bool:
+    """Whether compaction can actually free room in this context window.
+
+    Proactive compaction needs the fixed prompt to stay below the trigger so
+    the reset context is not immediately due for compaction again.  Reactive
+    compaction (after an overflow error) only needs the reset prompt to fit
+    inside the model's context window with a small safety margin.
+    """
+    overhead = minimal_prompt_tokens(system, tools)
+    if reactive:
+        budget = hard_prompt_limit_tokens(context_window)
+    else:
+        budget = compaction_trigger_tokens(context_window, max_tokens)
+    return overhead + MIN_CHECKPOINT_TOKENS <= budget
 
 
 def should_compact(

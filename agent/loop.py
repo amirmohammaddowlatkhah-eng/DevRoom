@@ -146,14 +146,16 @@ class AgentLoop:
     ) -> tuple[list[dict], str]:
         """Build the fresh post-compaction prompt from the checkpoint text."""
         seed = compaction.build_continuation_prompt(checkpoint_text)
-        base = compaction.estimate_prompt_tokens(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": compaction.build_continuation_prompt("")},
-            ],
-            tools or None,
-        ) + 32
-        available = compaction.compaction_trigger_tokens(context_window) - base
+        base = compaction.minimal_prompt_tokens(system, tools)
+        trigger = compaction.compaction_trigger_tokens(context_window)
+        # Prefer keeping the reset context below the proactive trigger so it is
+        # not immediately due again; when only reactive compaction can fit the
+        # prompt, clip the brief to the usable prompt budget instead.
+        if base + compaction.MIN_CHECKPOINT_TOKENS <= trigger:
+            target = trigger
+        else:
+            target = compaction.hard_prompt_limit_tokens(context_window)
+        available = target - base
         if available > 0 and compaction.estimate_text_tokens(checkpoint_text) > available:
             checkpoint_text = compaction.clip_text_to_tokens(
                 checkpoint_text, max(48, available), keep_tail_ratio=0.25
@@ -227,6 +229,15 @@ class AgentLoop:
         # Always expose every tool (CMD, files, web, code, memory) — no restrictions.
         tools = self._get_tools_for_mode(self._config.get("tool_mode", ToolMode.AUTO.value))
         context_window = compaction.resolve_context_window(self._client, self._config)
+        # Compaction cannot shrink the system prompt or tool schemas. When
+        # they already fill the context (tiny-context models), compacting on
+        # every message would loop forever, so skip it unless it can help.
+        can_compact_proactively = compaction.can_compact_prompt(
+            system, tools or None, context_window
+        )
+        can_compact_reactively = compaction.can_compact_prompt(
+            system, tools or None, context_window, reactive=True
+        )
 
         messages: list[dict] = [{"role": "system", "content": system}]
         history_items = [m for m in (history or []) if isinstance(m, dict)]
@@ -280,7 +291,12 @@ class AgentLoop:
 
             # Context compaction: compact shortly before the token ceiling, then
             # replace the active context with the saved continuation brief.
-            if force_compact or (not just_compacted and estimated >= trigger and len(messages) > 1):
+            if force_compact or (
+                can_compact_proactively
+                and not just_compacted
+                and estimated >= trigger
+                and len(messages) > 1
+            ):
                 self._set_status(compaction.COMPACTING_STATUS)
                 try:
                     result = compaction.compact_conversation(
@@ -323,7 +339,11 @@ class AgentLoop:
             try:
                 response = self._client.chat(messages, tools=tools or None)
             except AIClientError as exc:
-                if compaction.is_context_overflow_error(exc) and not just_compacted:
+                if (
+                    compaction.is_context_overflow_error(exc)
+                    and not just_compacted
+                    and can_compact_reactively
+                ):
                     logger.info("Context overflow reported by model; compacting and retrying")
                     force_compact = True
                     continue
