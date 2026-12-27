@@ -12,6 +12,12 @@ Release body, and the updater reads it from there).
 
 _Nothing yet — new features and fixes for the next release go here._
 
+## [0.0.5] - 2026-12-27
+
+### Changed
+
+- **New 0.0.5 development line**: started from the complete DevRoom 0.0.4 source tree; no user-facing 0.0.5 changes have been added yet.
+
 ## [0.0.4] - 2026-12-27
 
 ### Added
@@ -63,5 +69,6 @@ First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · C
 - **Open source**: licensed under GPL-3.0-or-later, free forever — no rebranding, no selling, no closed-source copies (see `NOTICE`).
 
 [Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.4...HEAD
+[0.0.5]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.5
 [0.0.4]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.4
 [0.0.1]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.1
