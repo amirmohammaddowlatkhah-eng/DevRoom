@@ -10,7 +10,13 @@ Release body, and the updater reads it from there).
 
 ## [Unreleased]
 
-_Nothing yet — new features and fixes for the next release go here._
+### Added
+
+- **Manual update in Settings → Updates**: **Check for Updates** now offers an **Update Now!** button when a newer version is available. Clicking it shows a live download progress bar with speed/ETA and clear download → verify → install stages, and when the bar is full displays `Installing new version, please wait.` before closing DevRoom, installing silently with no setup wizard or extra window, and restarting automatically.
+- **Resumable, cancellable update downloads**: a **Cancel** button stops the download while keeping the partial `.part` file; the next **Update Now!** resumes with an HTTP `Range` request instead of starting over.
+- **Safer and smarter update offer**: release notes can be previewed inline before installing, the security line shows SHA-256 + Windows Authenticode status, and modified existing files are auto-saved before the update restart (new unsaved files pause the restart inline so nothing is lost).
+- **Update reminders and retry**: **Remind Me Later** snoozes a version for 24 hours, **Skip This Version** hides it from automatic offers (with **Install Anyway** on a later manual check), mandatory releases omit those options, and failures offer inline **Try Again** plus a **View Update Log** shortcut.
+- **Duplicate-download avoidance**: already staged/verified installers for the same version are reused, and optional delta patch assets are detected and reported while the verified full installer remains the silent-install path.
 
 ## [0.0.5] - 2026-12-27
 

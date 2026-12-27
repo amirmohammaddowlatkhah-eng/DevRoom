@@ -22,6 +22,10 @@ log = logging.getLogger("devroom.updater")
 
 USER_AGENT = f"{APP_NAME}-Updater/{APP_VERSION} (+https://github.com/{GITHUB_OWNER}/{GITHUB_REPO})"
 _INSTALLER_RE = re.compile(r"^DevRoom-Setup-(?P<ver>.+)\.exe$", re.IGNORECASE)
+_DELTA_RE = re.compile(
+    r"^DevRoom-Delta-(?P<from>.+)-to-(?P<to>.+)\.zip$", re.IGNORECASE
+)
+_MANDATORY_MARKERS = ("[mandatory]", "[required]", "<!-- mandatory -->")
 
 
 @dataclass
@@ -37,6 +41,10 @@ class ReleaseInfo:
     installer_size: int = 0
     checksums_url: Optional[str] = None
     published_at: str = ""
+    mandatory: bool = False
+    delta_name: Optional[str] = None
+    delta_url: Optional[str] = None
+    delta_size: int = 0
 
 
 @dataclass
@@ -172,15 +180,42 @@ def fetch_latest_release(
 
     assets = data.get("assets") or []
     installer, checksums = _pick_installer(assets, version)
+    delta = _pick_delta(assets, version)
+    body = str(data.get("body") or "").strip()
+    name = str(data.get("name") or "")
+    lowered = f"{name}\n{body}".lower()
     info = ReleaseInfo(
         version=version,
         tag=tag,
-        notes=str(data.get("body") or "").strip(),
+        notes=body,
         page_url=str(data.get("html_url") or ""),
         installer_name=str(installer.get("name")) if installer else None,
         installer_url=str(installer.get("browser_download_url")) if installer else None,
         installer_size=int(installer.get("size") or 0) if installer else 0,
         checksums_url=str(checksums.get("browser_download_url")) if checksums else None,
         published_at=str(data.get("published_at") or ""),
+        mandatory=any(marker in lowered for marker in _MANDATORY_MARKERS),
+        delta_name=str(delta.get("name")) if delta else None,
+        delta_url=str(delta.get("browser_download_url")) if delta else None,
+        delta_size=int(delta.get("size") or 0) if delta else 0,
     )
     return CheckResponse(status="update", release=info, etag=new_etag, http_status=200)
+
+
+def _pick_delta(assets: list[dict], version: str) -> Optional[dict]:
+    """Find an optional delta patch from the running version to ``version``."""
+    want_from = normalize_version(APP_VERSION)
+    want_to = normalize_version(version)
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        match = _DELTA_RE.match(name)
+        if not match:
+            continue
+        if (
+            normalize_version(match.group("from")) == want_from
+            and normalize_version(match.group("to")) == want_to
+        ):
+            return asset
+    return None

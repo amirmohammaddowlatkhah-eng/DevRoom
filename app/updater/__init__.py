@@ -5,6 +5,7 @@
 Public API used by the rest of the app:
     start_background_update()        background check + silent download (startup)
     apply_pending_update_on_exit()   silent install + relaunch (after app.exec())
+    apply_update_now()               silent install immediately (Settings → Update Now!)
     maybe_show_whats_new(window)     one-time changelog dialog after an update
     check_now() / notes_for_current_version() / ...  (Settings → Updates)
 """
@@ -14,6 +15,7 @@ from app.updater.changelog import changelog_for_version, changelog_text
 from app.updater.checker import CheckResponse, ReleaseInfo, fetch_latest_release
 from app.updater.controller import (
     apply_pending_update_on_exit,
+    apply_update_now,
     check_now,
     pending_update,
     reconcile_state,
@@ -34,6 +36,7 @@ __all__ = [
     "CheckResponse",
     "ReleaseInfo",
     "apply_pending_update_on_exit",
+    "apply_update_now",
     "changelog_for_version",
     "changelog_text",
     "check_now",

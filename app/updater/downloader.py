@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from app.updater.checker import USER_AGENT
 
@@ -15,6 +15,15 @@ log = logging.getLogger("devroom.updater")
 CHUNK_SIZE = 256 * 1024
 
 ProgressCallback = Optional[Callable[[int, int], None]]
+CancelCallback = Optional[Callable[[], bool]]
+
+
+class DownloadCancelled(Exception):
+    """Raised when the user cancels an in-progress download.
+
+    The partial ``.part`` file is intentionally kept so the next attempt can
+    resume with an HTTP ``Range`` request instead of starting over.
+    """
 
 
 def sha256_file(path: Path) -> str:
@@ -50,37 +59,104 @@ def fetch_checksums(url: str, timeout: float = 15.0) -> dict[str, str]:
     return result
 
 
+def _is_cancelled(cancel: CancelCallback) -> bool:
+    if cancel is None:
+        return False
+    try:
+        return bool(cancel())
+    except Exception:  # noqa: BLE001 — a broken callback must not break downloads
+        return False
+
+
+def _hash_existing(path: Path, cancel: CancelCallback = None) -> Any:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            if _is_cancelled(cancel):
+                raise DownloadCancelled("Update download cancelled by the user.")
+            chunk = handle.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest
+
+
 def download_file(
     url: str,
     dest: Path,
     expected_sha256: Optional[str] = None,
     progress: ProgressCallback = None,
     timeout: tuple[float, float] = (10.0, 60.0),
+    *,
+    cancel: CancelCallback = None,
+    resume: bool = True,
 ) -> Path:
-    """Stream ``url`` into ``dest`` and verify its SHA-256.
+    """Stream ``url`` into ``dest``, resuming a partial file and verifying SHA-256.
 
-    The bytes are written to ``dest.part`` first; the file only appears at
-    ``dest`` once the hash matches, so an interrupted or tampered download can
-    never be installed.
+    Bytes are written to ``dest.part`` first; the file only appears at ``dest``
+    once the hash matches, so an interrupted or tampered download can never be
+    installed.  A cancelled or interrupted download keeps ``dest.part``; the
+    next call sends ``Range: bytes=<size>-`` and appends the remaining chunks
+    when the server supports it (GitHub releases do), otherwise it safely
+    restarts from zero.
     """
     import requests
 
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    digest = hashlib.sha256()
-    downloaded = 0
+    if _is_cancelled(cancel):
+        raise DownloadCancelled("Update download cancelled by the user.")
+
+    offset = 0
+    if resume and part.is_file():
+        try:
+            offset = part.stat().st_size
+        except OSError:
+            offset = 0
+
+    headers = {"User-Agent": USER_AGENT}
+    if offset > 0:
+        headers["Range"] = f"bytes={offset}-"
 
     with requests.get(
         url,
-        headers={"User-Agent": USER_AGENT},
+        headers=headers,
         stream=True,
         timeout=timeout,
     ) as response:
+        if offset > 0 and response.status_code == 416:
+            # The server no longer has that range (file replaced/truncated):
+            # discard the stale partial file and start cleanly once.
+            response.close()
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            return download_file(
+                url,
+                dest,
+                expected_sha256,
+                progress,
+                timeout,
+                cancel=cancel,
+                resume=False,
+            )
+
         response.raise_for_status()
-        total = int(response.headers.get("Content-Length") or 0)
-        with part.open("wb") as handle:
+        if offset > 0 and response.status_code != 206:
+            # Server ignored the Range header: restart from byte zero.
+            offset = 0
+        mode = "ab" if offset > 0 else "wb"
+        remaining = int(response.headers.get("Content-Length") or 0)
+        total = offset + remaining if offset > 0 and remaining > 0 else remaining
+        digest = _hash_existing(part, cancel) if offset > 0 else hashlib.sha256()
+        downloaded = offset
+
+        with part.open(mode) as handle:
             for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
+                if _is_cancelled(cancel):
+                    raise DownloadCancelled("Update download cancelled by the user.")
                 if not chunk:
                     continue
                 handle.write(chunk)
@@ -91,6 +167,9 @@ def download_file(
                         progress(downloaded, total)
                     except Exception:  # noqa: BLE001 — UI callback must never break download
                         pass
+
+    if _is_cancelled(cancel):
+        raise DownloadCancelled("Update download cancelled by the user.")
 
     actual = digest.hexdigest()
     if expected_sha256 and actual.lower() != expected_sha256.strip().lower():

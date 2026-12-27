@@ -16,11 +16,13 @@ Tabs:
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QRectF, QSize, Qt, QUrl
+from PySide6.QtCore import QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -35,11 +37,13 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
     QSpinBox,
     QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -79,6 +83,52 @@ from ui.theme_manager import (
 from ui.widgets.model_manager import ModelManagerPanel
 
 logger = logging.getLogger(__name__)
+
+
+class _UpdateDownloadWorker(QThread):
+    """Download/verify/resume an update installer without blocking the UI."""
+
+    progress = Signal(int, int)
+    stage = Signal(str)
+    finished_ok = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, release: Any, etag: Any = None, parent=None) -> None:
+        super().__init__(parent)
+        self._release = release
+        self._etag = etag
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:  # noqa: D401 - QThread entry
+        from app.updater.downloader import DownloadCancelled
+
+        try:
+            from app.updater.controller import download_and_stage
+
+            pending = download_and_stage(
+                self._release,
+                etag=self._etag,
+                progress=lambda done, total: self.progress.emit(int(done), int(total)),
+                stage=lambda text: self.stage.emit(str(text)),
+                cancel=self._cancel_event.is_set,
+                inspect_signature=True,
+            )
+        except DownloadCancelled:
+            self.cancelled.emit()
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc) or type(exc).__name__)
+            return
+        if pending is None:
+            self.failed.emit(
+                "The update could not be downloaded or verified. Check the update log for details."
+            )
+            return
+        self.finished_ok.emit(pending)
 
 
 class _Values:
@@ -262,6 +312,17 @@ class SettingsDialog(QDialog):
         self.resize(1180, 800)
         self._config = get_config()
         self._hw = detect_hardware()
+        # Manual update state (Updates tab).
+        self._available_release: Any = None
+        self._available_etag: Any = None
+        self._update_worker: Any = None
+        self._update_busy = False
+        self._update_installing = False
+        self._update_download_version = ""
+        self._update_download_total = 0
+        self._update_download_started = 0.0
+        self._update_available_skipped = False
+        self._update_available_mandatory = False
         # Live-preview state (UI tab): changes apply instantly and are rolled
         # back on Cancel; Save commits them to config.
         self._look_updating = False
@@ -1178,7 +1239,9 @@ class SettingsDialog(QDialog):
             f"{GITHUB_RELEASES_PAGE}\n"
             "on startup and verified before they are installed. After an update,\n"
             "the release notes are shown once on the first launch of the new version.\n"
-            "Run DevRoom with --no-update-check to disable the check for one session."
+            "Manual update: Check for Update → Update Now! shows download progress,\n"
+            "then closes DevRoom, installs silently and restarts automatically.\n"
+            "Run DevRoom with --no-update-check to disable the startup check for one session."
         )
         note.setWordWrap(True)
         note.setObjectName("noteLabel")
@@ -1186,10 +1249,34 @@ class SettingsDialog(QDialog):
         form.addRow("How it works:", note)
 
         check_row = QHBoxLayout()
-        self.check_updates_btn = QPushButton("Check for updates now")
+        self.check_updates_btn = QPushButton("Check for Updates")
         set_icon(self.check_updates_btn, "cloud-download", "teal", 14)
         self.check_updates_btn.clicked.connect(self._on_check_updates_now)
         check_row.addWidget(self.check_updates_btn)
+
+        self.update_now_btn = QPushButton("Update Now!")
+        self.update_now_btn.setObjectName("primary")
+        set_icon(self.update_now_btn, "play", "on-accent", 14)
+        self.update_now_btn.setToolTip(
+            "Download the new version with a progress bar, then install it silently "
+            "without any setup wizard and restart DevRoom."
+        )
+        self.update_now_btn.clicked.connect(self._on_update_now)
+        self.update_now_btn.setEnabled(False)
+        self.update_now_btn.setVisible(False)
+        check_row.addWidget(self.update_now_btn)
+
+        self.remind_later_btn = QPushButton("Remind Me Later")
+        self.remind_later_btn.setToolTip("Hide this update for 24 hours; DevRoom will remind you again later.")
+        self.remind_later_btn.clicked.connect(self._on_remind_later)
+        self.remind_later_btn.setVisible(False)
+        check_row.addWidget(self.remind_later_btn)
+
+        self.skip_version_btn = QPushButton("Skip This Version")
+        self.skip_version_btn.setToolTip("Do not offer this version again (you can still install it manually).")
+        self.skip_version_btn.clicked.connect(self._on_skip_version)
+        self.skip_version_btn.setVisible(False)
+        check_row.addWidget(self.skip_version_btn)
 
         self.show_changelog_btn = QPushButton("What's new in this version")
         set_icon(self.show_changelog_btn, "sparkles", "accent", 14)
@@ -1204,7 +1291,172 @@ class SettingsDialog(QDialog):
         self.update_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow("", self.update_status)
 
+        self.update_security_label = QLabel("")
+        self.update_security_label.setWordWrap(True)
+        self.update_security_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.update_security_label.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        self.update_security_label.setVisible(False)
+        form.addRow("", self.update_security_label)
+
+        self.update_notes_btn = QPushButton("What's new in this update")
+        self.update_notes_btn.setCheckable(True)
+        self.update_notes_btn.setVisible(False)
+        self.update_notes_btn.toggled.connect(self._on_toggle_update_notes)
+        form.addRow("", self.update_notes_btn)
+
+        self.update_notes_view = QTextBrowser()
+        self.update_notes_view.setOpenExternalLinks(True)
+        self.update_notes_view.setMaximumHeight(190)
+        self.update_notes_view.setStyleSheet("QTextBrowser { padding: 6px 10px; border-radius: 6px; }")
+        self.update_notes_view.setVisible(False)
+        form.addRow("", self.update_notes_view)
+
+        self.update_stage_label = QLabel("")
+        self.update_stage_label.setObjectName("noteLabel")
+        self.update_stage_label.setWordWrap(True)
+        self.update_stage_label.setVisible(False)
+        form.addRow("", self.update_stage_label)
+
+        progress_row = QHBoxLayout()
+        self.update_progress = QProgressBar()
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(0)
+        self.update_progress.setTextVisible(True)
+        self.update_progress.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.update_progress.setMinimumHeight(26)
+        self.update_progress.setFormat("Downloading update… %p%")
+        self.update_progress.setVisible(False)
+        self.update_progress.setStyleSheet(self._update_progress_style(installing=False))
+        progress_row.addWidget(self.update_progress, 1)
+
+        self.cancel_update_btn = QPushButton("Cancel")
+        self.cancel_update_btn.setToolTip("Cancel the download; the partial file is kept so you can resume later.")
+        self.cancel_update_btn.clicked.connect(self._on_cancel_update)
+        self.cancel_update_btn.setVisible(False)
+        progress_row.addWidget(self.cancel_update_btn)
+        form.addRow("", progress_row)
+
+        actions_row = QHBoxLayout()
+        self.retry_update_btn = QPushButton("Try Again")
+        self.retry_update_btn.clicked.connect(self._on_update_now)
+        self.retry_update_btn.setVisible(False)
+        actions_row.addWidget(self.retry_update_btn)
+        self.view_update_log_btn = QPushButton("View Update Log")
+        self.view_update_log_btn.clicked.connect(self._on_open_update_log)
+        self.view_update_log_btn.setVisible(False)
+        actions_row.addWidget(self.view_update_log_btn)
+        actions_row.addStretch()
+        form.addRow("", actions_row)
+
+        self.verify_signature.toggled.connect(lambda _c: self._refresh_update_security_label())
         return w
+
+    def _update_progress_style(self, *, installing: bool) -> str:
+        colors = active_colors()
+        text_color = colors["on_accent"] if installing else colors["text"]
+        return (
+            "QProgressBar {"
+            f" background-color: {colors['base']}; color: {text_color};"
+            f" border: 1px solid {colors['border']}; border-radius: 6px;"
+            " min-height: 26px; font-size: 12px; font-weight: 600;"
+            " text-align: center;"
+            "}"
+            "QProgressBar::chunk {"
+            f" background-color: {colors['accent']}; border-radius: 5px;"
+            "}"
+        )
+
+    def _reset_update_progress(self) -> None:
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(0)
+        self.update_progress.setFormat("Downloading update… %p%")
+        self.update_progress.setVisible(False)
+        self.update_progress.setStyleSheet(self._update_progress_style(installing=False))
+        self.update_stage_label.setText("")
+        self.update_stage_label.setVisible(False)
+        self.cancel_update_btn.setVisible(False)
+        self.cancel_update_btn.setEnabled(True)
+        self._update_download_started = 0.0
+
+    def _set_update_controls_enabled(self, enabled: bool) -> None:
+        for widget in (
+            self.check_updates_btn,
+            self.auto_update,
+            self.update_channel,
+            self.verify_signature,
+            self.show_changelog_btn,
+        ):
+            widget.setEnabled(enabled)
+        if enabled:
+            self.check_updates_btn.setEnabled(True)
+            # The Update Now! button is only usable while a release is offered.
+            self.update_now_btn.setEnabled(self._available_release is not None)
+            self.remind_later_btn.setEnabled(not self._update_available_mandatory)
+            self.skip_version_btn.setEnabled(not self._update_available_mandatory)
+        else:
+            self.update_now_btn.setEnabled(False)
+            self.remind_later_btn.setEnabled(False)
+            self.skip_version_btn.setEnabled(False)
+
+    def _on_toggle_update_notes(self, checked: bool) -> None:
+        has_notes = bool(self.update_notes_view.toPlainText().strip())
+        self.update_notes_view.setVisible(bool(checked) and has_notes)
+
+    def _update_log_path(self) -> Path:
+        try:
+            from app.updater.installer import INSTALL_LOG
+
+            return Path(INSTALL_LOG)
+        except Exception:  # noqa: BLE001
+            return LOGS_DIR / "updater-install.log"
+
+    def _on_open_update_log(self) -> None:
+        log_path = self._update_log_path()
+        target = log_path if log_path.exists() else log_path.parent
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _refresh_update_security_label(self, pending: object = None) -> None:
+        release = self._available_release
+        parts: list[str] = []
+        color = "#a6adc8"
+        if isinstance(pending, dict):
+            sha = str(pending.get("sha256") or "")
+            parts.append(f"SHA-256 verified: {sha[:16]}…" if sha else "SHA-256 checksum verified")
+            signature = pending.get("signature")
+            if isinstance(signature, dict) and signature.get("supported"):
+                if signature.get("ok"):
+                    signer = str(signature.get("signer") or "").strip()
+                    short_signer = signer.split(",")[0] if signer else "valid signature"
+                    parts.append(f"Authenticode: Valid ({short_signer})")
+                    color = "#a6e3a1"
+                else:
+                    parts.append(f"Authenticode: {signature.get('status') or 'Not signed'}")
+                    color = "#f9e2af"
+            elif isinstance(signature, dict):
+                parts.append("Authenticode: not available on this platform")
+            else:
+                parts.append("Authenticode: not checked")
+        elif release is not None:
+            parts.append("SHA-256 checksum verification is always enforced")
+            if self.verify_signature.isChecked():
+                parts.append("Windows Authenticode signature required")
+            else:
+                parts.append("Authenticode signature will be inspected after download")
+            if getattr(release, "delta_name", None):
+                size = getattr(release, "delta_size", 0) or 0
+                delta_txt = f" ({size / 1048576:.1f} MB)" if size else ""
+                parts.append(f"Delta patch available{delta_txt}; verified full installer is used for the silent update")
+        if parts:
+            self.update_security_label.setText("Security: " + " · ".join(parts))
+            self.update_security_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+            self.update_security_label.setVisible(True)
+        else:
+            self.update_security_label.setText("")
+            self.update_security_label.setVisible(False)
 
     def _current_notes(self) -> str:
         try:
@@ -1222,12 +1474,71 @@ class SettingsDialog(QDialog):
         if notes:
             show_changelog_dialog(self, APP_VERSION, notes, GITHUB_RELEASES_PAGE)
 
+    def _package_update_prefs(self) -> tuple[bool, bool, float]:
+        """Return ``(skipped, snoozed, snooze_until)`` for the offered release."""
+        release = self._available_release
+        try:
+            from app.updater.versioning import normalize_version
+
+            cfg = get_config()
+            target = normalize_version(getattr(release, "version", ""))
+            skipped = bool(target) and (
+                normalize_version(cfg.get("skipped_update_version", "")) == target
+            )
+            snooze_version = normalize_version(cfg.get("update_snooze_version", ""))
+            try:
+                until = float(cfg.get("update_snooze_until", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                until = 0.0
+            snoozed = bool(target) and snooze_version == target and until > time.time()
+            return skipped, snoozed, until
+        except Exception:  # noqa: BLE001
+            return False, False, 0.0
+
+    def _clear_update_deferral(self) -> None:
+        try:
+            from app.updater.versioning import normalize_version
+
+            cfg = get_config()
+            version = normalize_version(self._update_download_version)
+            if version and normalize_version(cfg.get("skipped_update_version", "")) == version:
+                cfg.set("skipped_update_version", "")
+            if version and normalize_version(cfg.get("update_snooze_version", "")) == version:
+                cfg.set("update_snooze_version", "")
+                cfg.set("update_snooze_until", 0.0)
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not clear update deferral", exc_info=True)
+
     def _on_check_updates_now(self) -> None:
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QApplication
 
         from app.updater import check_now
         from app.version import APP_VERSION, GITHUB_RELEASES_PAGE
+
+        if self._update_busy or self._update_installing:
+            return
+        self._available_release = None
+        self._available_etag = None
+        self._update_available_skipped = False
+        self._update_available_mandatory = False
+        for btn in (
+            self.update_now_btn,
+            self.remind_later_btn,
+            self.skip_version_btn,
+            self.update_notes_btn,
+            self.retry_update_btn,
+            self.view_update_log_btn,
+        ):
+            btn.setVisible(False)
+        self.update_now_btn.setEnabled(False)
+        self.update_now_btn.setText("Update Now!")
+        self.update_notes_btn.setChecked(False)
+        self.update_notes_view.setVisible(False)
+        self.update_notes_view.clear()
+        self.update_security_label.setVisible(False)
+        self.update_security_label.clear()
+        self._reset_update_progress()
 
         self.check_updates_btn.setEnabled(False)
         self.update_status.setStyleSheet("color: #a6adc8; font-size: 11px;")
@@ -1242,19 +1553,54 @@ class SettingsDialog(QDialog):
 
         if response.status == "update" and response.release is not None:
             rel = response.release
+            self._available_release = rel
+            self._available_etag = response.etag
+            self._update_available_mandatory = bool(getattr(rel, "mandatory", False))
+            skipped, snoozed, until = self._package_update_prefs()
+            self._update_available_skipped = skipped
             size = f" ({rel.installer_size / 1048576:.1f} MB)" if rel.installer_size else ""
-            self.update_status.setStyleSheet("color: #a6e3a1; font-size: 11px;")
-            self.update_status.setText(
-                f"Update available: v{rel.version}{size}. It is downloaded silently in the background "
-                "and installed when you close DevRoom; the release notes will be shown the next time it starts."
-            )
-            if self.auto_update.isChecked():
-                try:
-                    from app.updater import start_background_update
-
-                    start_background_update()
-                except Exception:  # noqa: BLE001
-                    pass
+            if skipped:
+                self.update_status.setStyleSheet("color: #f9e2af; font-size: 11px;")
+                self.update_status.setText(
+                    f"DevRoom v{rel.version}{size} was skipped. "
+                    "Click “Install Anyway” to download and install it, or wait for a newer release."
+                )
+                self.update_now_btn.setText("Install Anyway")
+                self.update_now_btn.setVisible(True)
+                self.update_now_btn.setEnabled(True)
+            elif snoozed:
+                until_txt = time.strftime("%Y-%m-%d %H:%M", time.localtime(until))
+                self.update_status.setStyleSheet("color: #a6e3a1; font-size: 11px;")
+                self.update_status.setText(
+                    f"Update available: DevRoom v{rel.version}{size}. "
+                    f"Reminder is snoozed until {until_txt}; you can still click “Update Now!”."
+                )
+                self.update_now_btn.setText("Update Now!")
+                self.update_now_btn.setVisible(True)
+                self.update_now_btn.setEnabled(True)
+            else:
+                mandatory_txt = (
+                    " This is a required update." if self._update_available_mandatory else ""
+                )
+                self.update_status.setStyleSheet("color: #a6e3a1; font-size: 11px;")
+                self.update_status.setText(
+                    f"Update available: DevRoom v{rel.version}{size}.{mandatory_txt} "
+                    "Click “Update Now!” to download it with progress and install silently."
+                )
+                self.update_now_btn.setText("Update Now!")
+                self.update_now_btn.setVisible(True)
+                self.update_now_btn.setEnabled(True)
+                if not self._update_available_mandatory:
+                    self.remind_later_btn.setVisible(True)
+                    self.remind_later_btn.setEnabled(True)
+                    self.skip_version_btn.setVisible(True)
+                    self.skip_version_btn.setEnabled(True)
+            notes = str(getattr(rel, "notes", "") or "").strip()
+            if notes:
+                self.update_notes_btn.setText(f"What's new in v{rel.version}")
+                self.update_notes_view.setMarkdown(notes)
+                self.update_notes_btn.setVisible(True)
+            self._refresh_update_security_label()
         elif response.status in ("latest", "not_modified"):
             self.update_status.setStyleSheet("color: #a6e3a1; font-size: 11px;")
             self.update_status.setText(
@@ -1266,6 +1612,343 @@ class SettingsDialog(QDialog):
                 "Could not check for updates right now (offline or GitHub unreachable). "
                 f"Try again later.  {response.error}"
             )
+            self.view_update_log_btn.setVisible(True)
+
+    def _on_update_now(self) -> None:
+        release = self._available_release
+        if (
+            release is None
+            or self._update_busy
+            or self._update_installing
+            or self._update_worker is not None
+        ):
+            return
+        self._update_busy = True
+        self._update_installing = False
+        self._update_download_version = str(getattr(release, "version", "") or "")
+        self._update_download_total = int(getattr(release, "installer_size", 0) or 0)
+        self._clear_update_deferral()
+        self._update_available_skipped = False
+        self.update_now_btn.setText("Update Now!")
+        self._update_download_started = time.monotonic()
+        self._set_update_controls_enabled(False)
+        for btn in (self.update_now_btn, self.remind_later_btn, self.skip_version_btn):
+            btn.setVisible(False)
+        self.retry_update_btn.setVisible(False)
+        self.view_update_log_btn.setVisible(False)
+        self.cancel_update_btn.setEnabled(True)
+        self.cancel_update_btn.setVisible(True)
+
+        self.update_status.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        self.update_status.setText(
+            f"Preparing download of DevRoom v{self._update_download_version}…"
+        )
+        self.update_stage_label.setText("● Preparing download…")
+        self.update_stage_label.setVisible(True)
+        self.update_progress.setStyleSheet(self._update_progress_style(installing=False))
+        self.update_progress.setRange(0, 0)  # busy until Content-Length is known
+        self.update_progress.setFormat("Preparing download…")
+        self.update_progress.setValue(0)
+        self.update_progress.setVisible(True)
+
+        worker = _UpdateDownloadWorker(release, self._available_etag, self)
+        worker.progress.connect(self._on_update_download_progress)
+        worker.stage.connect(self._on_update_stage)
+        worker.finished_ok.connect(self._on_update_download_ok)
+        worker.failed.connect(self._on_update_download_failed)
+        worker.cancelled.connect(self._on_update_cancelled)
+        worker.finished.connect(self._on_update_worker_finished)
+        self._update_worker = worker
+        worker.start()
+
+    def _on_update_stage(self, text: str) -> None:
+        if not self._update_busy or self._update_installing:
+            return
+        stage = str(text or "").strip()
+        if not stage:
+            return
+        if stage.startswith("Downloading"):
+            self.update_stage_label.setText("● Downloading update…")
+        elif stage.startswith("Verifying") or stage.startswith("Checking"):
+            self.update_stage_label.setText(f"● {stage}")
+        elif stage.startswith("Preparing"):
+            self.update_stage_label.setText("● Preparing silent installer…")
+        else:
+            self.update_stage_label.setText(f"● {stage}")
+        self.update_stage_label.setVisible(True)
+        if not stage.startswith("Downloading"):
+            self.update_status.setText(
+                f"DevRoom v{self._update_download_version}: {stage}"
+            )
+
+    def _on_cancel_update(self) -> None:
+        worker = self._update_worker
+        if worker is None or not self._update_busy:
+            return
+        self.cancel_update_btn.setEnabled(False)
+        self.update_stage_label.setText("● Cancelling download…")
+        self.update_status.setText("Cancelling the update download…")
+        worker.cancel()
+
+    def _on_update_download_progress(self, downloaded: int, total: int) -> None:
+        if not self._update_busy or self._update_installing:
+            return
+        version = self._update_download_version
+        done_bytes = max(0, int(downloaded))
+        done_mb = done_bytes / 1048576
+        effective_total = int(total or 0) or int(self._update_download_total or 0)
+        elapsed = max(0.001, time.monotonic() - (self._update_download_started or time.monotonic()))
+        speed_mb = (done_bytes / 1048576) / elapsed if done_bytes > 0 else 0.0
+        if effective_total > 0:
+            pct = max(0, min(100, int(done_bytes * 100 / effective_total)))
+            if self.update_progress.maximum() != 100:
+                self.update_progress.setRange(0, 100)
+            self.update_progress.setFormat("Downloading update… %p%")
+            self.update_progress.setValue(pct)
+            remaining = max(0, effective_total - done_bytes)
+            eta_txt = ""
+            if speed_mb > 0 and remaining > 0:
+                seconds = int(max(1, remaining / 1048576 / speed_mb))
+                eta_txt = f" · ~{seconds}s left" if seconds < 120 else f" · ~{seconds // 60}m {seconds % 60}s left"
+            speed_txt = f" · {speed_mb:.2f} MB/s" if speed_mb > 0 else ""
+            self.update_status.setText(
+                f"Downloading DevRoom v{version}… {done_mb:.1f} / "
+                f"{effective_total / 1048576:.1f} MB{speed_txt}{eta_txt}"
+            )
+        else:
+            speed_txt = f" · {speed_mb:.2f} MB/s" if speed_mb > 0 else ""
+            self.update_status.setText(
+                f"Downloading DevRoom v{version}… {done_mb:.1f} MB{speed_txt}"
+            )
+        if self.cancel_update_btn.isVisible():
+            self.update_stage_label.setText("● Downloading update…")
+
+    def _on_update_download_ok(self, pending: object) -> None:
+        if not self._update_busy or self._update_installing:
+            return
+        self._update_installing = True
+        version = self._update_download_version
+        if isinstance(pending, dict) and pending.get("version"):
+            version = str(pending.get("version"))
+            self._update_download_version = version
+        self.cancel_update_btn.setVisible(False)
+        self.update_stage_label.setText("● Step 4 of 4 · Starting silent installer…")
+        self.update_stage_label.setVisible(True)
+        self.update_progress.setStyleSheet(self._update_progress_style(installing=True))
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(100)
+        self.update_progress.setFormat("Installing new version, please wait.")
+        self.update_progress.setVisible(True)
+        self.update_status.setStyleSheet("color: #a6e3a1; font-size: 11px;")
+        self.update_status.setText(
+            f"DevRoom v{version} downloaded and verified. Installing silently — "
+            "DevRoom will restart automatically."
+        )
+        self._refresh_update_security_label(pending)
+        # Let the full bar and its "Installing…" caption stay readable for a
+        # moment, then start the hidden installer and close the app so it can
+        # replace the running files.
+        QTimer.singleShot(1500, self._finish_manual_update)
+
+    def _on_update_cancelled(self) -> None:
+        if self._update_installing:
+            return
+        self._update_busy = False
+        self.cancel_update_btn.setVisible(False)
+        self.update_stage_label.setText("Download cancelled — partial file kept for resume.")
+        self.update_stage_label.setVisible(True)
+        self.update_progress.setVisible(False)
+        self.update_status.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        self.update_status.setText(
+            "Download cancelled. The partial file is kept, so clicking “Update Now!” "
+            "will resume from where it stopped."
+        )
+        self._set_update_controls_enabled(True)
+        self.retry_update_btn.setVisible(False)
+        self.view_update_log_btn.setVisible(False)
+        self.update_now_btn.setVisible(self._available_release is not None)
+        self.update_now_btn.setEnabled(self._available_release is not None)
+        if (
+            self._available_release is not None
+            and not self._update_available_skipped
+            and not self._update_available_mandatory
+        ):
+            self.remind_later_btn.setVisible(True)
+            self.skip_version_btn.setVisible(True)
+
+    def _on_update_download_failed(self, message: str) -> None:
+        if self._update_installing:
+            return
+        self._update_busy = False
+        self.cancel_update_btn.setVisible(False)
+        self.update_progress.setVisible(False)
+        self.update_stage_label.setText("Download failed.")
+        self.update_stage_label.setVisible(True)
+        self.update_status.setStyleSheet("color: #f9e2af; font-size: 11px;")
+        detail = f"  {message}" if message else ""
+        self.update_status.setText(
+            "The update could not be downloaded or verified. "
+            f"Check your connection and try again.{detail}"
+        )
+        self._set_update_controls_enabled(True)
+        self.update_now_btn.setVisible(self._available_release is not None)
+        self.update_now_btn.setEnabled(self._available_release is not None)
+        self.retry_update_btn.setVisible(self._available_release is not None)
+        self.retry_update_btn.setEnabled(self._available_release is not None)
+        self.view_update_log_btn.setVisible(True)
+        if (
+            not self._update_available_skipped
+            and not self._update_available_mandatory
+            and not self.update_now_btn.isHidden()
+        ):
+            self.remind_later_btn.setVisible(True)
+            self.skip_version_btn.setVisible(True)
+
+    def _on_update_worker_finished(self) -> None:
+        worker = self.sender()
+        if worker is self._update_worker:
+            self._update_worker = None
+            worker.deleteLater()
+
+    def _on_remind_later(self) -> None:
+        release = self._available_release
+        if release is None:
+            return
+        until = time.time() + 24 * 3600
+        try:
+            from app.updater.versioning import normalize_version
+
+            cfg = get_config()
+            cfg.set("update_snooze_version", normalize_version(getattr(release, "version", "")))
+            cfg.set("update_snooze_until", until)
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not save update reminder")
+        for btn in (self.update_now_btn, self.remind_later_btn, self.skip_version_btn, self.retry_update_btn):
+            btn.setVisible(False)
+        until_txt = time.strftime("%Y-%m-%d %H:%M", time.localtime(until))
+        self.update_status.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        self.update_status.setText(
+            f"Reminder snoozed until {until_txt}. DevRoom will not auto-download "
+            f"v{getattr(release, 'version', '')} in the meantime; click “Check for Updates” anytime."
+        )
+
+    def _on_skip_version(self) -> None:
+        release = self._available_release
+        if release is None:
+            return
+        try:
+            from app.updater.versioning import normalize_version
+
+            get_config().set(
+                "skipped_update_version", normalize_version(getattr(release, "version", ""))
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not save skipped update version")
+        self._update_available_skipped = True
+        for btn in (self.update_now_btn, self.remind_later_btn, self.skip_version_btn, self.retry_update_btn):
+            btn.setVisible(False)
+        self.update_status.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        self.update_status.setText(
+            f"DevRoom v{getattr(release, 'version', '')} skipped. It will not be offered "
+            "or auto-downloaded again; click “Check for Updates” later to install anyway or "
+            "wait for a newer version."
+        )
+
+    def _on_update_unsaved(self, names: list[str]) -> None:
+        """Abort the restart inline (no popup) when new files are still unsaved."""
+        self._update_installing = False
+        self._update_busy = False
+        self.update_progress.setStyleSheet(self._update_progress_style(installing=False))
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(100)
+        self.update_progress.setFormat("Save unsaved files, then try again.")
+        self.update_progress.setVisible(True)
+        self.update_stage_label.setText("Restart paused — unsaved new files need saving.")
+        self.update_stage_label.setVisible(True)
+        self.update_status.setStyleSheet("color: #f9e2af; font-size: 11px;")
+        listed = ", ".join(str(n) for n in names[:4])
+        more = f" (+{len(names) - 4} more)" if len(names) > 4 else ""
+        self.update_status.setText(
+            f"Update cannot restart yet because these new files are unsaved: {listed}{more}. "
+            "Existing modified files were auto-saved. Save the new files, then click “Try Again”."
+        )
+        self._set_update_controls_enabled(True)
+        self.retry_update_btn.setVisible(True)
+        self.view_update_log_btn.setVisible(False)
+
+    def _finish_manual_update(self) -> None:
+        from PySide6.QtWidgets import QDialog
+
+        from app.updater import apply_update_now
+
+        if not self._update_installing:
+            return
+        parent = self.parent()
+        prepare = getattr(parent, "prepare_for_update_restart", None)
+        if callable(prepare):
+            try:
+                unsaved = list(prepare() or [])
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not auto-save editors before update restart")
+                unsaved = []
+            if unsaved:
+                self._on_update_unsaved(unsaved)
+                return
+        try:
+            started = bool(apply_update_now())
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Could not start the silent update installer")
+            self._on_update_install_failed(str(exc))
+            return
+        if not started:
+            self._on_update_install_failed("")
+            return
+
+        # Start the hidden installer helper first; now leave the modal dialog
+        # and close DevRoom so the helper can replace files and relaunch it.
+        QDialog.accept(self)
+
+        def _shutdown() -> None:
+            try:
+                if parent is not None and hasattr(parent, "close"):
+                    parent.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not close main window for update")
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
+        QTimer.singleShot(200, _shutdown)
+
+    def _on_update_install_failed(self, message: str) -> None:
+        self._update_installing = False
+        self._update_busy = False
+        self.update_progress.setStyleSheet(self._update_progress_style(installing=False))
+        self.update_progress.setFormat("Update install could not start.")
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(100)
+        self.update_progress.setVisible(True)
+        self.update_stage_label.setText("Silent install could not start.")
+        self.update_stage_label.setVisible(True)
+        self.update_status.setStyleSheet("color: #f9e2af; font-size: 11px;")
+        detail = f"  {message}" if message else ""
+        self.update_status.setText(
+            "The silent installer could not be started. The update stays downloaded "
+            f"and will be installed on the next exit, or try again.{detail}"
+        )
+        self._set_update_controls_enabled(True)
+        self.update_now_btn.setVisible(self._available_release is not None)
+        self.update_now_btn.setEnabled(self._available_release is not None)
+        self.retry_update_btn.setVisible(self._available_release is not None)
+        self.retry_update_btn.setEnabled(self._available_release is not None)
+        self.view_update_log_btn.setVisible(True)
+        if (
+            not self._update_available_skipped
+            and not self._update_available_mandatory
+            and not self.update_now_btn.isHidden()
+        ):
+            self.remind_later_btn.setVisible(True)
+            self.skip_version_btn.setVisible(True)
 
     # ── look preview (UI tab) ───────────────────────────────────────────
     def _selected_theme_key(self) -> str:
@@ -1600,8 +2283,10 @@ class SettingsDialog(QDialog):
             logger.exception("Failed to apply theme")
         self.accept()
 
-    # ── don't allow closing while llama-server is loading a model ────────
+    # ── don't allow closing while a model or update is in progress ───────
     def _busy_guard(self) -> bool:
+        if self._update_busy or self._update_installing:
+            return True
         if self.models_panel.is_loading():
             QMessageBox.information(
                 self,
@@ -1610,6 +2295,12 @@ class SettingsDialog(QDialog):
             )
             return True
         return False
+
+    def closeEvent(self, event) -> None:
+        if self._busy_guard():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def accept(self) -> None:
         if self._busy_guard():

@@ -2643,6 +2643,38 @@ class MainWindow(QMainWindow):
             self._update_tab_title(editor)
             self._sync_context()
 
+    def prepare_for_update_restart(self) -> list[str]:
+        """Auto-save existing modified files before the updater restarts DevRoom.
+
+        Returns titles of editors that still have unsaved changes and cannot be
+        saved automatically (new/untitled files), so the Updates tab can ask
+        the user to save them instead of silently losing work.
+        """
+        unsaved: list[str] = []
+        for i in range(self.editor_tabs.count()):
+            editor = self.editor_tabs.widget(i)
+            if not isinstance(editor, EditorWidget) or not editor.is_modified:
+                continue
+            title = self.editor_tabs.tabText(i).lstrip("● ").strip() or editor.file_path.name
+            if getattr(editor, "_untitled", False) or not editor.file_path.exists():
+                unsaved.append(title)
+                continue
+            try:
+                if editor.save():
+                    self._update_tab_title(editor)
+                else:
+                    unsaved.append(title)
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not auto-save %s before update", editor.file_path)
+                unsaved.append(title)
+        if unsaved:
+            return unsaved
+        try:
+            self._sync_context()
+        except Exception:  # noqa: BLE001
+            pass
+        return []
+
     def _close_other_tabs(self, keep_index: int) -> None:
         keep_widget = self.editor_tabs.widget(keep_index)
         for i in range(self.editor_tabs.count() - 1, -1, -1):

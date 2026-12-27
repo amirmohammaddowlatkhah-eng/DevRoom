@@ -347,6 +347,10 @@ DEFAULTS: dict[str, Any] = {
     "update_channel": "stable",
     # Require a valid Windows Authenticode signature on downloaded updates
     "verify_update_signature": False,
+    # Manual update reminders: skip a specific version or snooze for 24 hours.
+    "skipped_update_version": "",
+    "update_snooze_version": "",
+    "update_snooze_until": 0.0,
     # Last version whose "What's new" dialog has been shown (None = never).
     "whats_new_seen_version": None,
 }
