@@ -111,9 +111,10 @@ jobs:
           $version = "${{ steps.ver.outputs.version }}"
           $tag = "${{ steps.ver.outputs.tag }}"
           $setup = "output/DevRoom-Setup-$version.exe"
+          $installerName = Split-Path $setup -Leaf
           $notes = Get-Content output/release-notes.md -Raw
           if (-not $notes.Trim()) { $notes = "DevRoom v$version" }
-          $notes = $notes.Trim() + "`n`n---`n**Download:** ``$setup`` — Windows 10/11 x64 installer (per-user, silent auto-update built in)`n**Verify:** SHA-256 is in ``checksums.txt```n`n**MADE IN IRAN! · Created by SoloDev**`n"
+          $notes = $notes.Trim() + "`n`n---`n**Download:** ``$installerName`` — Windows 10/11 x64 installer (per-user, silent auto-update built in)`n**Verify:** SHA-256 is in ``checksums.txt```n`n**MADE IN IRAN! · Created by SoloDev**`n"
           $notes | Out-File -Encoding utf8 output/release-notes.md
           gh release view $tag --repo ${{ github.repository }} *> $null
           if ($LASTEXITCODE -eq 0) {
