@@ -1,0 +1,31 @@
+# DevRoom — Ruff configuration
+# Conservative defaults so the existing codebase stays green; new modules are
+# expected to stay clean under these rules.
+target-version = "py310"
+line-length = 110
+
+exclude = [
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "build",
+    "dist",
+    "output",
+    "resources",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "V0.0.1",
+    "V0.0.2",
+    "V0.0.3",
+]
+
+[lint]
+select = ["E9", "F63", "F7", "F82"]
+ignore = []
+
+[lint.per-file-ignores]
+# Build scripts and tests intentionally use dynamic imports and helper patterns.
+"tests/**" = ["F401", "F811", "F841"]

@@ -59,6 +59,7 @@ def get_tool_registry() -> ToolRegistry:
             code_tools,
             file_tools,
             git_tools,
+            knowledge_tools,
             project_tools,
             search_tools,
             shell_tools,
@@ -69,6 +70,7 @@ def get_tool_registry() -> ToolRegistry:
         shell_tools.register_all(_registry)
         project_tools.register_all(_registry)
         search_tools.register_all(_registry)
+        knowledge_tools.register_all(_registry)
         code_tools.register_all(_registry)
         git_tools.register_all(_registry)
         time_tools.register_all(_registry)

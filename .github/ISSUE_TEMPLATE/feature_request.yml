@@ -1,0 +1,45 @@
+name: Feature request
+description: Suggest an improvement or a new capability for DevRoom.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the workflow that is currently hard or missing.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should DevRoom do? Include UI wording or examples if you have them.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - AI assistant / agent
+        - Model loading / performance
+        - Editor / workspace
+        - Team collaboration
+        - Updates / installer
+        - UI / accessibility
+        - Documentation
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: This request keeps DevRoom free, open source and local-first.
+          required: true

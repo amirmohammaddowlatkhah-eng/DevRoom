@@ -427,6 +427,28 @@ class SettingsDialog(QDialog):
         set_combo_icon(self.tools_mode, 1, "hand", "warn", 14)
         form.addRow("Tool selection:", self.tools_mode)
 
+        self.agent_permissions = QComboBox()
+        self.agent_permissions.addItem("Safe (read-only tools)", "safe")
+        self.agent_permissions.addItem("Trusted (read, edit, shell — default)", "trusted")
+        self.agent_permissions.addItem("Full (everything, including web)", "full")
+        self.agent_permissions.setToolTip(
+            "Policy enforced before every agent tool call:\n"
+            "• Safe — only reading/searching is allowed; file edits, shell and web are refused.\n"
+            "• Trusted — reading, editing and shell commands run; web tools follow the web toggle.\n"
+            "• Full — every tool is allowed (web included).\n"
+            "Every allowed/denied call is written to the agent audit log."
+        )
+        form.addRow("Agent permissions:", self.agent_permissions)
+
+        self.rag_enabled = QCheckBox(
+            "Use the local project index (RAG) to attach relevant code to agent prompts"
+        )
+        self.rag_enabled.setToolTip(
+            "Builds/updates an incremental local index under the DevRoom data folder and "
+            "attaches the most relevant snippets to each agent turn. No network access."
+        )
+        form.addRow(self.rag_enabled)
+
         outer.addWidget(self._section_label("Inline AI features"))
         inline_form = self._new_form()
         outer.addLayout(inline_form)
@@ -468,8 +490,10 @@ class SettingsDialog(QDialog):
 
         outer.addWidget(self._section_label("Permissions"))
         self.cmd_status_note = QLabel(
-            "AI actions run autonomously — no confirmation prompts.\n"
-            "CMD tool (cmd.exe), file tools, downloads and package installs are always allowed."
+            "AI actions run without confirmation prompts; the Agent permissions policy above "
+            "decides what is allowed.\n"
+            "Trusted (default): CMD tool (cmd.exe), file tools, downloads and package installs run.\n"
+            "Safe: read-only. Full: everything. All calls are recorded in the agent audit log."
         )
         self.cmd_status_note.setWordWrap(True)
         self.cmd_status_note.setStyleSheet("color: #a6e3a1; font-size: 11px;")
@@ -1132,6 +1156,23 @@ class SettingsDialog(QDialog):
         )
         form.addRow(self.auto_update)
 
+        self.update_channel = QComboBox()
+        self.update_channel.addItem("Stable (released versions)", "stable")
+        self.update_channel.addItem("Beta (includes pre-releases)", "beta")
+        self.update_channel.setToolTip(
+            "Stable only installs normal releases. Beta also considers GitHub pre-releases."
+        )
+        form.addRow("Update channel:", self.update_channel)
+
+        self.verify_signature = QCheckBox(
+            "Require a valid Windows Authenticode signature on downloaded updates"
+        )
+        self.verify_signature.setToolTip(
+            "Extra safety: refuse an update installer whose Authenticode signature is not valid. "
+            "SHA-256 checksum verification is always enforced."
+        )
+        form.addRow(self.verify_signature)
+
         note = QLabel(
             "Updates are downloaded from\n"
             f"{GITHUB_RELEASES_PAGE}\n"
@@ -1292,6 +1333,10 @@ class SettingsDialog(QDialog):
         # AI
         self._select_combo_data(self.ai_mode, cfg.get("ai_editor_mode"), AIEditorMode.CHAT.value)
         self._select_combo_data(self.tools_mode, cfg.get("tool_mode"), ToolMode.AUTO.value)
+        self._select_combo_data(
+            self.agent_permissions, cfg.get("agent_permission_mode", "trusted"), "trusted"
+        )
+        self.rag_enabled.setChecked(cfg.get_bool("rag_enabled", True))
         self.inline_suggestions.setChecked(cfg.get_bool("inline_suggestions", True))
         self._set_spin(
             self.inline_ghost_delay,
@@ -1461,6 +1506,10 @@ class SettingsDialog(QDialog):
 
         # Updates
         self.auto_update.setChecked(cfg.get_bool("auto_update", True))
+        self._select_combo_data(
+            self.update_channel, cfg.get("update_channel", "stable"), "stable"
+        )
+        self.verify_signature.setChecked(cfg.get_bool("verify_update_signature", False))
 
     def _on_restore_defaults(self) -> None:
         if QMessageBox.question(
@@ -1497,6 +1546,8 @@ class SettingsDialog(QDialog):
         self._config.update({
             "ai_editor_mode": self.ai_mode.currentData(),
             "tool_mode": self.tools_mode.currentData(),
+            "agent_permission_mode": self.agent_permissions.currentData() or "trusted",
+            "rag_enabled": self.rag_enabled.isChecked(),
             "inline_suggestions": self.inline_suggestions.isChecked(),
             "inline_debug": self.inline_debug.isChecked(),
             "inline_ghost_delay_ms": self.inline_ghost_delay.value(),
@@ -1538,6 +1589,8 @@ class SettingsDialog(QDialog):
             "backup_max_file_mb": self.backup_max_file_mb.value(),
             # Updates
             "auto_update": self.auto_update.isChecked(),
+            "update_channel": self.update_channel.currentData() or "stable",
+            "verify_update_signature": self.verify_signature.isChecked(),
         }, save=False)
         # Persist every model load setting (basic + advanced) from the Models tab.
         self.models_panel.apply_settings_to_config()

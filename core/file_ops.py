@@ -27,6 +27,18 @@ _last_prune_ts: float = 0.0
 _PRUNE_INTERVAL_SEC = 300  # Prune at most once every 5 minutes
 
 
+def _record_agent_change(method: str, *args, **kwargs) -> None:
+    """Journal a mutation for the active agent turn (if any) for undo support."""
+    try:
+        from agent import checkpoints
+
+        recorder = checkpoints.current_recorder()
+        if recorder is not None:
+            getattr(recorder, method)(*args, **kwargs)
+    except Exception:  # noqa: BLE001 — undo journaling must never break file ops
+        logger.debug("Could not record agent checkpoint change", exc_info=True)
+
+
 def _clamp_int(value, default: int, minimum: int, maximum: int) -> int:
     try:
         number = int(value)
@@ -203,7 +215,10 @@ def create_file(path: Path | str, content: str = "", overwrite: bool = False) ->
     if p.exists() and not overwrite:
         raise FileExistsError(f"File already exists: {p}")
     if p.exists() and overwrite:
+        _record_agent_change("record_update", p)
         backup_file(p)
+    else:
+        _record_agent_change("record_created", p)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     get_bus().publish(EventTopic.FILE_CREATED, {"path": str(p)}, source="file_ops")
@@ -215,7 +230,10 @@ def write_file(path: Path | str, content: str) -> bool:
     """Overwrite a file's content (with backup of the previous version)."""
     p = Path(path)
     if p.exists():
+        _record_agent_change("record_update", p)
         backup_file(p)
+    else:
+        _record_agent_change("record_created", p)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
     get_bus().publish(EventTopic.FILE_MODIFIED, {"path": str(p)}, source="file_ops")
@@ -228,6 +246,7 @@ def delete_file(path: Path | str) -> bool:
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(str(p))
+    _record_agent_change("record_deleted", p)
     if p.is_file():
         backup_file(p)
         p.unlink()
@@ -243,6 +262,7 @@ def move_path(src: Path | str, dst: Path | str) -> bool:
     s, d = Path(src), Path(dst)
     if not s.exists():
         raise FileNotFoundError(str(s))
+    _record_agent_change("record_moved", s, d)
     if s.is_file():
         backup_file(s)
     d.parent.mkdir(parents=True, exist_ok=True)
@@ -261,6 +281,7 @@ def copy_path(src: Path | str, dst: Path | str) -> bool:
     s, d = Path(src), Path(dst)
     if not s.exists():
         raise FileNotFoundError(str(s))
+    _record_agent_change("record_created", d, is_dir=s.is_dir())
     if s.is_dir():
         shutil.copytree(s, d, dirs_exist_ok=True)
     else:

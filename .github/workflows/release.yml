@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.0.3 → builds the Windows installer, writes checksums.txt
+# Push a tag like v0.0.4 → builds the Windows installer, writes checksums.txt
 # and publishes a public GitHub Release that DevRoom's silent auto-updater
 # picks up automatically.  The release body is taken from CHANGELOG.md.
 on:
@@ -113,7 +113,7 @@ jobs:
           $setup = "output/DevRoom-Setup-$version.exe"
           $notes = Get-Content output/release-notes.md -Raw
           if (-not $notes.Trim()) { $notes = "DevRoom v$version" }
-          $notes = $notes.Trim() + "`n`n---`n**Download:** ``$setup`` (installer, per-user, silent auto-update built in)`n**Verify:** SHA-256 is in ``checksums.txt```n"
+          $notes = $notes.Trim() + "`n`n---`n**Download:** ``$setup`` — Windows 10/11 x64 installer (per-user, silent auto-update built in)`n**Verify:** SHA-256 is in ``checksums.txt```n`n**MADE IN IRAN! · Created by SoloDev**`n"
           $notes | Out-File -Encoding utf8 output/release-notes.md
           gh release view $tag --repo ${{ github.repository }} *> $null
           if ($LASTEXITCODE -eq 0) {

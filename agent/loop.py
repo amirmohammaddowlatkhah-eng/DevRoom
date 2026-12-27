@@ -190,6 +190,40 @@ class AgentLoop:
         history: Optional[list[dict]] = None,
         checkpoint: str = "",
     ) -> str:
+        """Run one turn inside an undo checkpoint journal (when a project is open)."""
+        root = None
+        try:
+            info = get_project_root_info()
+            if isinstance(info, dict):
+                root = info.get("root")
+        except Exception:  # noqa: BLE001
+            root = None
+        journaling = False
+        if root:
+            try:
+                from agent import checkpoints
+
+                checkpoints.begin_turn(root, user_message)
+                journaling = True
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not start agent checkpoint", exc_info=True)
+        try:
+            return self._run_inner(user_message, history, checkpoint)
+        finally:
+            if journaling:
+                try:
+                    from agent import checkpoints
+
+                    checkpoints.end_turn()
+                except Exception:  # noqa: BLE001
+                    logger.debug("Could not close agent checkpoint", exc_info=True)
+
+    def _run_inner(
+        self,
+        user_message: str,
+        history: Optional[list[dict]] = None,
+        checkpoint: str = "",
+    ) -> str:
         """
         Process one user message with optional prior chat history and an optional
         saved continuation brief from an earlier compaction.
@@ -210,6 +244,27 @@ class AgentLoop:
                 f"{scope_info['root']} (source: {scope_info.get('source') or 'project'}). "
                 "All tools are restricted to this root; relative paths resolve inside it."
             )
+            try:
+                from agent.project_memory import format_project_memory
+                from agent.rag import build_rag_context
+
+                memory_text = format_project_memory(scope_info.get("root"))
+                if memory_text:
+                    system += (
+                        "\n\nLong-term project memory (decisions/patterns from earlier sessions; "
+                        "save new durable facts with remember_project):\n" + memory_text
+                    )
+                if self._cfg_bool("rag_enabled", True):
+                    snippets = build_rag_context(
+                        scope_info.get("root"), user_message, top_k=4
+                    )
+                    if snippets:
+                        system += (
+                            "\n\nRelevant project snippets from the local index "
+                            "(use search_knowledge to explore further):\n" + snippets
+                        )
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not inject project context", exc_info=True)
         else:
             system += (
                 "\n\n⚠️ NO PROJECT PATH IS AVAILABLE. Every tool call will return a "
@@ -538,14 +593,67 @@ class AgentLoop:
         if not isinstance(args, dict):
             args = {}
 
+        name = _canonical_tool_name(name)
+        allow_web = self._cfg_bool("allow_web_search", True)
+        try:
+            from agent.audit import record_tool_audit
+            from agent.permissions import check_tool_permission
+
+            decision = check_tool_permission(
+                name,
+                self._config.get("agent_permission_mode", "trusted"),
+                allow_web=allow_web,
+            )
+        except Exception:  # noqa: BLE001
+            decision = None
+        if decision is not None and not decision.allowed:
+            try:
+                record_tool_audit(
+                    name,
+                    args,
+                    allowed=False,
+                    mode=decision.mode,
+                    reason=decision.reason,
+                    ok=False,
+                    project_root=str(root),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return {
+                "ok": False,
+                "error": decision.reason,
+                "code": "permission_denied",
+            }
+
+        def _finish_tool(result_value: dict, *, ok: bool) -> dict:
+            try:
+                from agent.audit import record_tool_audit
+
+                record_tool_audit(
+                    name,
+                    args,
+                    allowed=True,
+                    mode=getattr(decision, "mode", "trusted"),
+                    ok=ok,
+                    project_root=str(root),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return result_value
+
         with project_root_scope(root):
             if name == "remember":
-                return remember(args.get("key", ""), args.get("value", ""))
+                res = remember(args.get("key", ""), args.get("value", ""))
+                return _finish_tool(res, ok=bool(res.get("ok", False)))
             if name == "recall":
-                return recall(args.get("key", ""))
+                res = recall(args.get("key", ""))
+                return _finish_tool(res, ok=bool(res.get("ok", False)))
 
-            name = _canonical_tool_name(name)
-            if name in _WEB_TOOL_NAMES and not self._cfg_bool("allow_web_search", True):
+            if (
+                name in _WEB_TOOL_NAMES
+                and not allow_web
+                and getattr(decision, "mode", "") != "full"
+            ):
                 return {
                     "ok": False,
                     "error": "Web access is disabled. Enable “Allow AI to search the web” in Settings → AI.",
@@ -555,11 +663,13 @@ class AgentLoop:
             if not tool:
                 return {"ok": False, "error": f"Unknown tool: {name}"}
 
-            # No confirmation checks: every tool runs immediately, but only
-            # inside the active project root enforced by agent.tools.scope.
+            # No confirmation prompts: tools run immediately inside the active
+            # project root; the permission policy above can still deny them.
             try:
                 result = tool.run(**args)
-                return result if isinstance(result, dict) else {"ok": True, "result": result}
+                value = result if isinstance(result, dict) else {"ok": True, "result": result}
+                return _finish_tool(value, ok=bool(value.get("ok", True)))
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Tool '%s' failed", name)
-                return {"ok": False, "error": str(exc), "code": getattr(exc, "code", "error")}
+                value = {"ok": False, "error": str(exc), "code": getattr(exc, "code", "error")}
+                return _finish_tool(value, ok=False)

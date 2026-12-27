@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from ai import tune_cache
+from ai.load_plan import resolve_load_plan
 from ui.common.icons import set_icon, set_tab_icon
 from ai.gguf import GgufInfo, guess_quantization, inspect_gguf
 from ai.hardware import HardwareProfile, refresh_hardware_memory
@@ -48,9 +49,14 @@ from ai.optimizer import (
     LlamaParams,
     architecture_profile,
     auto_tune_details,
+    ensure_context_extrapolation,
+    estimate_context_memory,
     hardware_tuned_params,
+    max_context_for_memory,
+    resolve_context_coverage,
     suggested_architecture_params,
     summarize_auto_tune,
+    usable_memory_for_context,
 )
 
 _CACHE_TYPES = ["f16", "f32", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl", "f8_e4m3"]
@@ -176,6 +182,8 @@ class ModelLoadSettingsWidget(QWidget):
 
         def _edited(*_args, n=name) -> None:
             self._on_auto_field_edited(n)
+            if n in ("n_ctx", "rope_scaling", "rope_scale"):
+                self._update_context_status()
 
         if isinstance(widget, (QSpinBox, QDoubleSpinBox)):
             widget.valueChanged.connect(_edited)
@@ -433,6 +441,19 @@ class ModelLoadSettingsWidget(QWidget):
             tip="Prompt context length (-c). 0 = take from model metadata.",
         )
         form.addRow("Context size (-c):", self._lockable(self.n_ctx, "n_ctx"))
+        self.ctx_extrap_label = QLabel("")
+        self.ctx_extrap_label.setWordWrap(True)
+        self.ctx_extrap_label.setStyleSheet("color: #8a91b0; font-size: 11px;")
+        self.ctx_extrap_label.hide()
+        form.addRow(self.ctx_extrap_label)
+        self.fit_ctx_btn = QPushButton("Fit context to available memory")
+        self.fit_ctx_btn.setToolTip(
+            "Set the context size to the largest value that should fit in the "
+            "available GPU/RAM memory (leaves a safety margin for weights and "
+            "compute buffers). It locks the field so auto-tune keeps your choice."
+        )
+        self.fit_ctx_btn.clicked.connect(self._fit_context_to_memory)
+        form.addRow(self.fit_ctx_btn)
 
         self.n_gpu_layers = self._spin(
             -1, 999, special="Auto (llama.cpp)",
@@ -740,6 +761,16 @@ class ModelLoadSettingsWidget(QWidget):
 
         rope_box = QGroupBox("RoPE / YaRN context extension")
         rope_form = self._form(rope_box)
+        self.auto_yarn_context = self._check(
+            "Auto-extend context with YaRN when the selected size exceeds the model's native limit",
+            tip="When enabled (default), choosing a context larger than the model's "
+            "training context turns on YaRN with the smallest scale that covers it, "
+            "so llama-server really uses the full selected size. Manual RoPE choices "
+            "(None / Linear) are never overridden. When disabled, a too-large context "
+            "is capped by llama-server at the native limit unless you configure YaRN yourself.",
+        )
+        self.auto_yarn_context.toggled.connect(lambda *_: self._update_context_status())
+        rope_form.addRow(self.auto_yarn_context)
         self.rope_scaling = self._combo(
             [("From model", ""), ("None", "none"), ("Linear", "linear"), ("YaRN", "yarn")],
             tip="RoPE frequency scaling method (--rope-scaling).",
@@ -785,6 +816,10 @@ class ModelLoadSettingsWidget(QWidget):
             tip="YaRN low correction dim / beta fast (--yarn-beta-fast).",
         )
         rope_form.addRow("YaRN beta fast:", self.yarn_beta_fast)
+        self.rope_scaling.currentIndexChanged.connect(lambda *_: self._update_context_status())
+        self.rope_scale.valueChanged.connect(lambda *_: self._update_context_status())
+        self.cache_type_k.currentIndexChanged.connect(lambda *_: self._update_context_status())
+        self.cache_type_v.currentIndexChanged.connect(lambda *_: self._update_context_status())
         outer.addWidget(rope_box)
 
         ctx_box = QGroupBox("Context cache")
@@ -1764,6 +1799,7 @@ class ModelLoadSettingsWidget(QWidget):
         ("override_tensor", "override_tensor"),
         # RoPE / context
         ("rope_scaling", "rope_scaling"),
+        ("auto_yarn_context", "auto_yarn_context"),
         ("rope_scale", "rope_scale"),
         ("rope_freq_base", "rope_freq_base"),
         ("rope_freq_scale", "rope_freq_scale"),
@@ -1971,6 +2007,21 @@ class ModelLoadSettingsWidget(QWidget):
                 self._set_widget_value(attr, val)
         finally:
             self._suppress_override_write = prev
+        # API key may live in the secret store instead of config.json.
+        try:
+            if not self.api_key.text().strip():
+                from app.secrets import get_secret
+
+                secret = get_secret("llama_api_key", "")
+                if secret:
+                    prev = self._suppress_override_write
+                    self._suppress_override_write = True
+                    try:
+                        self.api_key.setText(secret)
+                    finally:
+                        self._suppress_override_write = prev
+        except Exception:  # noqa: BLE001
+            pass
         self._load_pins_for(self._model_path)
         auto = bool(cfg.get_bool("auto_optimize", True)) if cfg is not None else True
         self.auto_opt_chk.setChecked(auto)
@@ -1982,12 +2033,72 @@ class ModelLoadSettingsWidget(QWidget):
         data = {key: self._get_widget_value(attr) for attr, key in self._FIELD_WIDGETS}
         data["auto_optimize"] = self.auto_opt_chk.isChecked()
         data["auto_arch_preset"] = self.auto_arch_preset_chk.isChecked()
+        # Keep the API key out of plaintext config.json when secure storage works.
+        api_key = str(data.get("api_key") or "").strip()
+        if api_key:
+            try:
+                from app.secrets import set_secret
+
+                if set_secret("llama_api_key", api_key):
+                    data["api_key"] = ""
+            except Exception:  # noqa: BLE001
+                pass
         if self._model_path is None:
             data["auto_pinned_fields"] = sorted(self._pinned)
+        else:
+            # Persist the effective runtime context/RoPE values from the single
+            # source of truth (resolve_load_plan) so config.json reflects what
+            # llama-server will really receive.
+            try:
+                plan = resolve_load_plan(
+                    self._raw_params(),
+                    self._model_path,
+                    hw=self._hw,
+                    info=self._gguf_info,
+                )
+                effective = plan.effective_n_ctx
+                if effective > 0:
+                    data["effective_context_size"] = int(effective)
+                    data["effective_rope_scaling"] = (
+                        "yarn"
+                        if plan.coverage.mode in ("auto_yarn", "yarn")
+                        else data.get("rope_scaling", "")
+                    )
+                    data["effective_rope_scale"] = float(plan.rope_scale)
+            except Exception:  # noqa: BLE001
+                pass
         return data
 
-    def params(self) -> LlamaParams:
+    def _raw_params(self) -> LlamaParams:
         return LlamaParams(**{key: self._get_widget_value(attr) for attr, key in self._FIELD_WIDGETS})
+
+    def resolved_load_plan(self):
+        """Pure load plan for the current widget state (None without a model)."""
+        if self._model_path is None:
+            return None
+        return resolve_load_plan(
+            self._raw_params(),
+            self._model_path,
+            hw=self._hw,
+            info=self._gguf_info,
+        )
+
+    def params(self) -> LlamaParams:
+        params = self._raw_params()
+        if self._model_path is not None:
+            try:
+                params = resolve_load_plan(
+                    params,
+                    self._model_path,
+                    hw=self._hw,
+                    info=self._gguf_info,
+                ).resolved_params
+            except Exception:  # noqa: BLE001
+                try:
+                    ensure_context_extrapolation(params, self._model_path)
+                except Exception:  # noqa: BLE001
+                    pass
+        return params
 
     def apply_params_overrides(self, values: dict[str, Any]) -> None:
         prev = self._suppress_override_write
@@ -1998,6 +2109,7 @@ class ModelLoadSettingsWidget(QWidget):
                     self._set_widget_value(key, value)
         finally:
             self._suppress_override_write = prev
+        self._update_context_status()
 
     def reset_defaults(self) -> None:
         """Reset every field to its LlamaParams default (does not save by itself)."""
@@ -2030,6 +2142,16 @@ class ModelLoadSettingsWidget(QWidget):
                     tune_cache.remove_model_override(self._model_path, name)
             except Exception:  # noqa: BLE001
                 pass
+            if not checked:
+                # A lock may have been inherited from the global pin list;
+                # unlocking the field here must release that pin too.
+                try:
+                    raw = self._config.get("auto_pinned_fields") if self._config is not None else None
+                    if isinstance(raw, (list, tuple, set)) and name in {str(n) for n in raw}:
+                        rest = sorted({str(n) for n in raw if n and str(n) != name})
+                        self._config.set("auto_pinned_fields", rest, save=False)
+                except Exception:  # noqa: BLE001
+                    pass
         else:
             try:
                 if self._config is not None:
@@ -2043,12 +2165,21 @@ class ModelLoadSettingsWidget(QWidget):
     def _on_auto_field_edited(self, name: str) -> None:
         if self._suppress_override_write:
             return
-        if name not in self._pinned or self._model_path is None:
+        if name not in self._pinned:
             return
-        try:
-            tune_cache.set_model_override(self._model_path, name, self._get_widget_value(name))
-        except Exception:  # noqa: BLE001
-            pass
+        value = self._get_widget_value(name)
+        if self._model_path is not None:
+            try:
+                tune_cache.set_model_override(self._model_path, name, value)
+            except Exception:  # noqa: BLE001
+                pass
+        elif self._config is not None:
+            # Global pin edited before choosing a model: remember the manual
+            # value in config so selecting a model keeps it locked and visible.
+            try:
+                self._config.set(name, value, save=False)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _update_auto_field_enabled(self) -> None:
         auto = self.auto_opt_chk.isChecked() if hasattr(self, "auto_opt_chk") else False
@@ -2072,23 +2203,36 @@ class ModelLoadSettingsWidget(QWidget):
     def _load_pins_for(self, model_path: Optional[Path]) -> None:
         self._pinned = set()
         values: dict[str, Any] = {}
+        global_pins: set[str] = set()
+        try:
+            raw = self._config.get("auto_pinned_fields") if self._config is not None else None
+        except Exception:  # noqa: BLE001
+            raw = None
+        if isinstance(raw, (list, tuple, set)):
+            global_pins = {str(n) for n in raw if n}
         if model_path is not None:
             try:
-                values = tune_cache.get_model_overrides(model_path)
+                values = tune_cache.get_model_overrides(model_path) or {}
             except Exception:  # noqa: BLE001
                 values = {}
-            self._pinned = {str(k) for k in values.keys()}
+            # Global pins apply to every model; per-model overrides win.
+            self._pinned = {str(k) for k in values.keys()} | global_pins
         else:
-            raw = None
-            try:
-                raw = self._config.get("auto_pinned_fields") if self._config is not None else None
-            except Exception:  # noqa: BLE001
-                raw = None
-            if isinstance(raw, (list, tuple, set)):
-                self._pinned = {str(n) for n in raw if n}
+            self._pinned = set(global_pins)
         prev = self._suppress_override_write
         self._suppress_override_write = True
         try:
+            if model_path is not None:
+                override_names = {str(k) for k in values.keys()}
+                for name in sorted(global_pins - override_names):
+                    if not hasattr(self, name) or self._config is None:
+                        continue
+                    try:
+                        value = self._config.get(name)
+                    except Exception:  # noqa: BLE001
+                        value = None
+                    if value is not None:
+                        self._set_widget_value(name, value)
             for name, value in values.items():
                 if hasattr(self, name):
                     self._set_widget_value(name, value)
@@ -2096,6 +2240,7 @@ class ModelLoadSettingsWidget(QWidget):
             self._suppress_override_write = prev
         self._apply_pin_button_states()
         self._update_auto_field_enabled()
+        self._update_context_status()
 
     def reset_to_auto(self) -> None:
         """Release all locked fields for the current model and re-apply auto."""
@@ -2104,15 +2249,15 @@ class ModelLoadSettingsWidget(QWidget):
                 tune_cache.clear_model_overrides(self._model_path)
             except Exception:  # noqa: BLE001
                 pass
-        else:
-            try:
-                if self._config is not None:
-                    self._config.set("auto_pinned_fields", [], save=False)
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            if self._config is not None:
+                self._config.set("auto_pinned_fields", [], save=False)
+        except Exception:  # noqa: BLE001
+            pass
         self._pinned = set()
         self._apply_pin_button_states()
         self._update_auto_field_enabled()
+        self._update_context_status()
         if self._model_path is not None:
             if self.auto_opt_chk.isChecked():
                 self.apply_auto_for_model(self._model_path)
@@ -2203,6 +2348,131 @@ class ModelLoadSettingsWidget(QWidget):
         if name:
             self.chat_template.setText(str(name))
 
+    def _fit_context_to_memory(self) -> None:
+        """Pick the largest context that fits available memory and lock it in."""
+        if self._model_path is None:
+            return
+        try:
+            raw = self._raw_params()
+            value = max_context_for_memory(
+                self._model_path,
+                self._hw,
+                cache_type_k=raw.cache_type_k,
+                cache_type_v=raw.cache_type_v,
+                info=self._gguf_info,
+                allow_extend=bool(self.auto_yarn_context.isChecked()),
+            )
+        except Exception:  # noqa: BLE001
+            value = 0
+        if value <= 0:
+            self.ctx_extrap_label.setStyleSheet("color: #ed8796; font-size: 11px;")
+            self.ctx_extrap_label.setText(
+                "Could not estimate a safe context size for this model/hardware."
+            )
+            self.ctx_extrap_label.show()
+            return
+        if self.auto_opt_chk.isChecked() and "n_ctx" not in self._pinned:
+            btn = self._lock_buttons.get("n_ctx")
+            if btn is not None:
+                btn.setChecked(True)
+        self.n_ctx.setValue(int(value))
+        if self.auto_opt_chk.isChecked() and self._model_path is not None and "n_ctx" in self._pinned:
+            try:
+                tune_cache.set_model_override(self._model_path, "n_ctx", int(value))
+            except Exception:  # noqa: BLE001
+                pass
+        self._update_context_status()
+
+    def _update_context_status(self) -> None:
+        """Explain how the selected context relates to the model's native limit."""
+        lbl = getattr(self, "ctx_extrap_label", None)
+        if lbl is None:
+            return
+        train = 0
+        if self._model_path is not None and self._gguf_info is not None:
+            try:
+                train = int(getattr(self._gguf_info, "context_length", 0) or 0)
+            except (TypeError, ValueError):
+                train = 0
+        if self._model_path is None or train <= 0:
+            lbl.setText("")
+            lbl.hide()
+            return
+        try:
+            raw = self._raw_params()
+        except Exception:  # noqa: BLE001
+            lbl.setText("")
+            lbl.hide()
+            return
+        plan = resolve_load_plan(
+            raw, self._model_path, hw=self._hw, info=self._gguf_info
+        )
+        cov = plan.coverage
+        n_ctx = cov.requested_ctx
+        effective = plan.effective_n_ctx if plan.effective_n_ctx > 0 else train
+        cache_desc = f"{raw.cache_type_k}/{raw.cache_type_v}"
+        try:
+            mem = plan.memory
+            if mem is None:
+                raise ValueError("No memory estimate")
+            mem_text = (
+                f" Estimated KV cache: ~{mem.kv_gb:.2f} GB ({cache_desc}), "
+                f"model weights: ~{mem.weights_gb:.2f} GB "
+                f"(total ~{mem.total_gb:.2f} GB)."
+            )
+            available = plan.available_gb
+            over_budget = available > 0 and mem.total_gb > available
+        except Exception:  # noqa: BLE001
+            mem_text = ""
+            available = 0.0
+            over_budget = False
+        if over_budget:
+            mem_text += (
+                f" ⚠ This may not fit in the available ~{available:.1f} GB — lower the "
+                "context/KV precision or free memory."
+            )
+        color = "#8a91b0"
+        if cov.mode == "model_default":
+            text = (
+                f"Model native context: {train:,} tokens — 0 uses the model's default "
+                f"({train:,} tokens).{mem_text}"
+            )
+        elif cov.mode == "native":
+            text = (
+                f"Model native context: {train:,} tokens — selected {n_ctx:,} fits directly."
+                f"{mem_text}"
+            )
+        elif cov.mode == "auto_yarn":
+            color = "#f9e2af"
+            text = (
+                f"⚠ Selected context {n_ctx:,} exceeds this model's native {train:,}-token "
+                f"training context. Effective at load: {n_ctx:,} tokens via YaRN "
+                f"×{cov.yarn_scale:g} (auto-enabled) so llama-server really uses the full "
+                f"size (may use more memory and reduce output quality).{mem_text}"
+            )
+        elif cov.mode == "yarn":
+            color = "#f9e2af"
+            text = (
+                f"⚠ Selected context {n_ctx:,} exceeds this model's native {train:,}-token "
+                f"training context. Effective at load: {n_ctx:,} tokens via YaRN "
+                f"×{cov.yarn_scale:g} (configured).{mem_text}"
+            )
+        elif cov.mode == "conflict":
+            color = "#ed8796"
+            text = (
+                f"⚠ Selected context {n_ctx:,} exceeds this model's native {train:,}-token "
+                f"context, but {cov.conflict_reason}; llama-server will cap it at about "
+                f"{effective:,} tokens. Set RoPE scaling to YaRN (or From model) or enable "
+                f"automatic YaRN to really use all {n_ctx:,} tokens.{mem_text}"
+            )
+        else:
+            text = f"Selected context: {n_ctx:,} tokens.{mem_text}"
+        if over_budget:
+            color = "#ed8796"
+        lbl.setStyleSheet(f"color: {color}; font-size: 11px;")
+        lbl.setText(text)
+        lbl.show()
+
     def _refresh_arch_info(self) -> None:
         """Render the architecture info block for the current model."""
         if self._model_path is None:
@@ -2210,6 +2480,7 @@ class ModelLoadSettingsWidget(QWidget):
             self.arch_preset_btn.setEnabled(False)
             self.bar_preset_btn.setEnabled(False)
             self.arch_preset_status.setText("")
+            self._update_context_status()
             if self.auto_opt_chk.isChecked():
                 self.auto_opt_status.setText(
                     "Select a model to auto-tune the best settings for your hardware."
@@ -2283,6 +2554,7 @@ class ModelLoadSettingsWidget(QWidget):
         for note in profile["notes"]:
             lines.append(f"• {note}")
         self.arch_info_label.setText("<br>".join(lines))
+        self._update_context_status()
 
     def set_model_info(self, model_path: Optional[Path], is_link: bool = False) -> None:
         self._model_path = Path(model_path) if model_path is not None else None
@@ -2380,7 +2652,13 @@ class ModelLoadSettingsWidget(QWidget):
     def preview_command(self) -> str:
         model_str = str(self._model_path) if self._model_path else "<model.gguf>"
         try:
-            args = self.params().to_cli_args(model_str)
+            plan = self.resolved_load_plan() if self._model_path else None
+            if plan is not None and plan.cli_args:
+                args = list(plan.cli_args)
+            elif plan is not None and plan.resolved_params is not None:
+                args = plan.resolved_params.to_cli_args(model_str)
+            else:
+                args = self.params().to_cli_args(model_str)
         except Exception as exc:  # noqa: BLE001
             return f"<error building command: {exc}>"
         return "llama-server.exe " + subprocess.list2cmdline(args)

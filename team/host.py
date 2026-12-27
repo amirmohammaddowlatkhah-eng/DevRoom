@@ -388,6 +388,16 @@ class TeamHostServer:
             if profile.muted:
                 return False, "muted", "You are muted by the host."
             return True, "", ""
+        if mt == MessageType.SESSION_SHARE.value:
+            if not self._permissions.can(member_id, Action.SEND_CHAT):
+                return False, "permission_denied", "Your role does not allow sharing chats."
+            if profile.muted:
+                return False, "muted", "You are muted by the host."
+            payload = env.payload if isinstance(env.payload, dict) else {}
+            action = str(payload.get("action") or "share")
+            if action not in ("share", "unshare"):
+                return False, "protocol", "Unknown chat share action."
+            return True, "", ""
 
         if mt == MessageType.DOC_SYNC.value:
             if not self._permissions.can(member_id, Action.EDIT_FILE):

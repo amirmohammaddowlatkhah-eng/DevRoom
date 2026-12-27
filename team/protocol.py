@@ -66,6 +66,9 @@ class MessageType(str, Enum):
     PROJECT_SHARE = "project.share"
     PROJECT_REQUEST = "project.request"
     AI_SHARE = "ai.share"
+    # Team shared AI chats and the shared-AI pending request queue
+    SESSION_SHARE = "session.share"
+    AI_QUEUE = "ai.queue"
 
 
 @dataclass

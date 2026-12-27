@@ -1,0 +1,75 @@
+name: CI
+
+# Runs on every push/PR: fast static checks, a build smoke test and the test
+# suite.  Kept separate from release.yml, which builds and publishes installers.
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+  QT_QPA_PLATFORM: offscreen
+
+jobs:
+  quality:
+    name: Lint, type-check & smoke test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Ruff (undefined names, syntax errors)
+        run: python -m ruff check .
+
+      - name: Mypy (new v0.0.4 modules)
+        run: python -m mypy
+
+      - name: Version + changelog consistency
+        run: python scripts/bump_version.py --check
+
+      - name: Build smoke test
+        run: python scripts/build_smoke_test.py
+
+  tests:
+    name: Test suite
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run tests
+        run: python -m pytest tests -q

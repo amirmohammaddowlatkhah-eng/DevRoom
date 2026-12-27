@@ -40,9 +40,14 @@ def _ensure_dirs() -> None:
 
 
 def _init_logging() -> None:
-    from errors.logger import setup_logging
+    import uuid
+
+    from errors.logger import set_log_context, setup_logging
 
     setup_logging()
+    # Structured session id: attached to every log line of this app run and
+    # included in diagnostics bundles for correlating user reports.
+    set_log_context(session_id=f"session-{uuid.uuid4().hex[:10]}")
 
 
 def _install_exception_hook() -> None:
@@ -160,6 +165,25 @@ def bootstrap() -> int:
             schedule_python_association_prompt(window, opened_file)
         except Exception:  # noqa: BLE001
             log.debug("Python association prompt skipped", exc_info=True)
+
+    # 7b. First-run onboarding wizard (hardware summary, suggested models).
+    try:
+        if opened_file is None and cfg.get_bool("first_run", True) and not cfg.get_bool(
+            "onboarding_completed", False
+        ):
+            from PySide6.QtCore import QTimer
+
+            from ui.widgets.pro_tools import OnboardingDialog
+
+            def _show_onboarding() -> None:
+                try:
+                    OnboardingDialog(window, config=cfg).exec()
+                except Exception:  # noqa: BLE001
+                    log.debug("Onboarding wizard failed", exc_info=True)
+
+            QTimer.singleShot(700, _show_onboarding)
+    except Exception:  # noqa: BLE001
+        log.debug("Onboarding setup skipped", exc_info=True)
 
     # 8. Silent auto-update (GitHub Releases) + one-time "What's new" notes.
     #    Both are best-effort: any failure is logged and never blocks startup.

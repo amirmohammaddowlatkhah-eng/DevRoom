@@ -95,6 +95,7 @@ DEFAULTS: dict[str, Any] = {
     "check_tensors": False,
     # ── Model loading: context / RoPE / YaRN ─────────────────────────────
     "rope_scaling": "",
+    "auto_yarn_context": True,
     "rope_scale": 0.0,
     "rope_freq_base": 0.0,
     "rope_freq_scale": 0.0,
@@ -324,15 +325,28 @@ DEFAULTS: dict[str, Any] = {
     "terminal_scrollback": 5000,
     "terminal_shell": "",
     "terminal_follow_workspace": True,
-    # Behavior — the AI is fully autonomous: tools never ask for permission.
+    # Behavior — tools never prompt; the policy below decides what may run.
+    # safe = read-only · trusted = read/write/shell (default) · full = everything
     "confirm_file_ops": False,
     "confirm_shell_commands": False,
     "allow_web_search": True,
-    # First run
+    "agent_permission_mode": "trusted",
+    "rag_enabled": True,
+    # First run / onboarding wizard
     "first_run": True,
+    "onboarding_completed": False,
+    # Optional crash/error reporting (off by default — privacy first)
+    "error_reporting": False,
+    # llama-server request queue / rate limiting (0 = unlimited)
+    "ai_request_concurrency": 1,
+    "ai_rate_limit_per_minute": 0,
     # Silent auto-update from GitHub Releases (downloaded in the background,
     # installed silently when DevRoom closes; notes shown once afterwards).
     "auto_update": True,
+    # Update channel: stable (default) or beta (includes pre-releases)
+    "update_channel": "stable",
+    # Require a valid Windows Authenticode signature on downloaded updates
+    "verify_update_signature": False,
     # Last version whose "What's new" dialog has been shown (None = never).
     "whats_new_seen_version": None,
 }

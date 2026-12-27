@@ -1,0 +1,34 @@
+# DevRoom — pre-commit hooks (install once with: pre-commit install)
+# Runs the same fast checks as the CI "quality" job before every commit.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-json
+      - id: check-added-large-files
+        args: ["--maxkb=2048"]
+      - id: detect-private-key
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks:
+      - id: ruff
+        args: ["check"]
+
+  - repo: local
+    hooks:
+      - id: version-changelog-check
+        name: Version + CHANGELOG consistency
+        entry: python scripts/bump_version.py --check
+        language: system
+        pass_filenames: false
+      - id: build-smoke-test
+        name: Build smoke test
+        entry: python scripts/build_smoke_test.py
+        language: system
+        pass_filenames: false

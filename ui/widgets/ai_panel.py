@@ -1714,6 +1714,17 @@ class AIPanel(QWidget):
         self._on_new_chat()
         return removed
 
+    def current_conversation_snapshot(self) -> dict:
+        """Return a plain copy of the open conversation for team sharing."""
+        first = self._messages[0] if self._messages else {}
+        title = str(first.get("content") or "New Chat")[:60].replace("\n", " ").strip() or "New Chat"
+        messages = [
+            {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+            for m in self._messages
+            if isinstance(m, dict) and str(m.get("content") or "").strip()
+        ]
+        return {"id": str(getattr(self, "_conv_id", "") or ""), "title": title, "messages": messages}
+
     def _persist_conversation(self) -> None:
         try:
             title = self._messages[0]["content"][:36] if self._messages else "New Chat"
@@ -1875,6 +1886,10 @@ class AIPanel(QWidget):
 
     def set_client(self, client) -> None:
         self._client = client
+        try:
+            self._refresh_token_meter()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ── host-shared AI controls ──────────────────────────────────────────
     def _on_share_toggled(self, checked: bool) -> None:
@@ -2014,7 +2029,32 @@ class AIPanel(QWidget):
             value = 0
         return max(1024, value) if value > 0 else 8192
 
+    def _live_context_window(self) -> int:
+        """Real context size from the connected llama-server (0 if unavailable)."""
+        client = getattr(self, "_client", None)
+        getter = getattr(client, "get_context_size", None)
+        if callable(getter):
+            try:
+                value = int(getter() or 0)
+                if value > 0:
+                    return max(1024, value)
+            except Exception:  # noqa: BLE001
+                pass
+        for attr in ("context_size", "context_window", "n_ctx"):
+            try:
+                value = int(getattr(client, attr, 0) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                return max(1024, value)
+        return 0
+
     def _context_window_size(self) -> int:
+        # The running server's /props value is the truth; it also protects the
+        # meter when llama-server capped the requested context.
+        live = self._live_context_window()
+        if live > 0:
+            return live
         stored = self._usage_int((self._token_usage or {}).get("context_window"))
         if stored > 0:
             return stored
@@ -2043,7 +2083,8 @@ class AIPanel(QWidget):
                 "completion_tokens": 0,
                 "total_tokens": estimated,
                 "used_tokens": estimated,
-                "context_window": self._config_context_window(),
+                "context_window": self._live_context_window()
+                or self._config_context_window(),
                 "step": 0,
                 "cumulative_prompt_tokens": 0,
                 "cumulative_completion_tokens": 0,

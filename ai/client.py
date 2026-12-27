@@ -103,9 +103,15 @@ def _normalize_messages(messages: list[dict]) -> list[dict]:
 class LlamaClient:
     """Thin wrapper around llama-server's /v1 endpoints."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, api_key: str = "") -> None:
         self.base_url = base_url.rstrip("/")
+        self.api_key = str(api_key or "")
         self._context_size_cache = 0
+
+    def _auth_headers(self) -> dict[str, str]:
+        if self.api_key:
+            return {"Authorization": f"Bearer {self.api_key}"}
+        return {}
 
     # ── server properties ───────────────────────────────────────────────
     def get_context_size(self, timeout: float = 2.0) -> int:
@@ -117,7 +123,9 @@ class LlamaClient:
         if self._context_size_cache > 0:
             return self._context_size_cache
         try:
-            r = requests.get(f"{self.base_url}/props", timeout=timeout)
+            r = requests.get(
+                f"{self.base_url}/props", headers=self._auth_headers(), timeout=timeout
+            )
             if r.status_code >= 400:
                 return 0
             data = r.json()
@@ -151,7 +159,9 @@ class LlamaClient:
     # ── models ───────────────────────────────────────────────────────────
     def list_models(self) -> list[dict]:
         try:
-            r = requests.get(f"{self.base_url}/v1/models", timeout=5)
+            r = requests.get(
+                f"{self.base_url}/v1/models", headers=self._auth_headers(), timeout=5
+            )
             r.raise_for_status()
             return r.json().get("data", [])
         except requests.RequestException as exc:
@@ -177,7 +187,21 @@ class LlamaClient:
             payload["tool_choice"] = "auto"
 
         try:
-            r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, timeout=timeout)
+            from ai.request_queue import request_slot
+
+            slot_ctx = request_slot(priority=1)
+        except Exception:  # noqa: BLE001
+            import contextlib
+
+            slot_ctx = contextlib.nullcontext()
+        try:
+            with slot_ctx:
+                r = requests.post(
+                    f"{self.base_url}/v1/chat/completions",
+                    json=payload,
+                    headers=self._auth_headers(),
+                    timeout=timeout,
+                )
         except requests.RequestException as exc:
             raise AIClientError(f"Chat request failed: {exc}") from exc
         if r.status_code >= 400:
@@ -204,30 +228,40 @@ class LlamaClient:
             "stream": True,
         }
         try:
-            with requests.post(
-                f"{self.base_url}/v1/chat/completions",
-                json=payload,
-                stream=True,
-                timeout=600,
-            ) as r:
-                if r.status_code >= 400:
-                    raise AIClientError(
-                        f"Streaming failed: {_response_error_detail(r)}"
-                    )
-                for line in r.iter_lines(decode_unicode=True):
-                    if not line:
-                        continue
-                    if line.startswith("data: "):
-                        data = line[6:]
-                        if data.strip() == "[DONE]":
-                            break
-                        try:
-                            obj = json.loads(data)
-                            delta = obj.get("choices", [{}])[0].get("delta", {})
-                            content = delta.get("content")
-                            if content:
-                                yield content
-                        except json.JSONDecodeError:
+            from ai.request_queue import request_slot
+
+            slot_ctx = request_slot(priority=0)
+        except Exception:  # noqa: BLE001
+            import contextlib
+
+            slot_ctx = contextlib.nullcontext()
+        try:
+            with slot_ctx:
+                with requests.post(
+                    f"{self.base_url}/v1/chat/completions",
+                    json=payload,
+                    headers=self._auth_headers(),
+                    stream=True,
+                    timeout=600,
+                ) as r:
+                    if r.status_code >= 400:
+                        raise AIClientError(
+                            f"Streaming failed: {_response_error_detail(r)}"
+                        )
+                    for line in r.iter_lines(decode_unicode=True):
+                        if not line:
                             continue
+                        if line.startswith("data: "):
+                            data = line[6:]
+                            if data.strip() == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(data)
+                                delta = obj.get("choices", [{}])[0].get("delta", {})
+                                content = delta.get("content")
+                                if content:
+                                    yield content
+                            except json.JSONDecodeError:
+                                continue
         except requests.RequestException as exc:
             raise AIClientError(f"Streaming failed: {exc}") from exc

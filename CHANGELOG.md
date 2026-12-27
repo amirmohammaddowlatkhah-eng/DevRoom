@@ -12,19 +12,26 @@ Release body, and the updater reads it from there).
 
 _Nothing yet — new features and fixes for the next release go here._
 
-## [0.0.3] - 2026-12-26
+## [0.0.4] - 2026-12-27
 
 ### Added
 
+- **Safer, smarter AI agent**: three tool permission modes (`Safe` read-only, `Trusted` default, `Full` everything), an append-only JSONL audit log of every tool call (with secret redaction), and per-turn undo checkpoints (**AI → Undo Last Agent Turn**) that restore files created, edited, moved, copied or deleted by a turn. The agent can also search the open project through a local lexical RAG index (`search_knowledge`) and keep long-term per-project notes and decisions (`remember_project`, `recall_project`).
+- **Smarter context handling**: the requested context size is now actually applied (with automatic YaRN extrapolation when it exceeds the model's training context), manual RoPE settings are respected with a conflict warning, a KV-cache/weights memory estimate warns when the context does not fit and offers **Fit context to available memory**, and after load the real server context is read from `/props` and shown in the token meter with a warning on mismatch.
 - **UI appearance studio (Settings → UI)**: pick a theme from the gallery with live preview (including cancel and restoring defaults), and customize accent color, interface density, corner radius and global UI font size. Editor colors, popups and the AI assistant panel now follow the selected theme.
 - **More settings wired into the app**: inline ghost-text delay, backup retention (days, total MB and per-file MB), web search result count / fetch length limit / request timeout, editor options (tab size, word wrap, auto-indent, auto-close pairs, trim trailing whitespace, auto-save and interval, diagnostics), terminal options (font family/size, scrollback, shell, follow workspace) and web search engine.
-- **Much more capable AI agent**: new and extended tools for files (`create_file`, `apply_edit`, `edit_file_lines`, `read_file_lines`, `move_path`, `copy_path`, `delete_file`, `make_dir`, `diff_files`, `replace_in_files`, `get_file_info`), project exploration (`find_files`, `search_code` with regex/glob/context lines, `get_project_tree`, `analyze_project`, `get_environment_info`), code (`analyze_code`, `list_symbols`, `find_symbol`, `check_syntax`, `run_tests`, `debug_run`), git (`git_status`, `git_diff`, `git_log`, `git_show`), time (`get_current_time`, `calculate_time`) and web (`web_search` with automatic fallback across free search providers, and `web_fetch`).
-- **Live token usage meter in the AI assistant panel**: shows used / total context tokens on a slim progress bar (read from the server's usage data or estimated when the server omits it) and resets when you start a new chat.
-- **Live model-load progress in the Model Manager**: while a GGUF model is loading, see the live progress bar plus the model's real total size, GPU/CPU offload, loading phase and notes (with automatic fallback attempts if the first load fails).
-- **Automatic context compaction**: when the conversation approaches the context limit or the server reports a context overflow, the agent summarizes the work into a saved checkpoint and continues from it instead of failing.
+- **Much more capable AI agent**: new and extended tools for files (`create_file`, `apply_edit`, `edit_file_lines`, `read_file_lines`, `move_path`, `copy_path`, `delete_file`, `make_dir`, `diff_files`, `replace_in_files`, `get_file_info`), project exploration (`find_files`, `search_code` with regex/glob/context lines, `get_project_tree`, `analyze_project`, `get_environment_info`), code (`analyze_code`, `list_symbols`, `find_symbol`, `check_syntax`, `run_tests`, `debug_run`), git (`git_status`, `git_diff`, `git_log`, `git_show`), time (`get_current_time`, `calculate_time`), web (`web_search` with automatic fallback across free search providers, and `web_fetch`), plus project knowledge (`search_knowledge`, `remember_project`, `recall_project`).
+- **Model Hub & benchmarking**: a curated GGUF catalog with capability tags and RAM/VRAM requirements, hardware-aware suggestions, resumable downloads with SHA-256 verification, and a tokens/second benchmark in the new System Dashboard.
+- **First-run onboarding wizard** (hardware summary, recommended models and disk space) and a **System Dashboard & Diagnostics** dialog with live system/server/queue status and one-click redacted diagnostics bundle export.
+- **Structured logs, request/session IDs and history**: log lines carry request/session IDs and are redacted for secrets; model-load and update events are recorded and shown in the dashboard and included in the diagnostics bundle.
+- **Secrets & update security**: API keys move to a secret store (Windows Credential Manager when available, DPAPI-encrypted local file fallback, environment override) and are kept out of `config.json`, logs, audit logs and diagnostics. Updates can require a valid Windows Authenticode signature, you can choose the **Stable** or **Beta** channel, and delta patches (`scripts/build_delta_patch.py`) update only changed files after SHA-256 verification.
+- **Team shared AI upgrades**: host-shared AI now uses an access token (the configured API key or a per-share token) with automatic client reconnect; team members can share AI chats (**Team → Share Current AI Chat with Team**, browse and import via **Team → Team Shared Chats…**) and queue prompts for the host's shared AI with live queue presence.
+- **Request queue & rate limiting**: all llama-server chat calls (streaming and non-streaming) go through a priority queue with configurable concurrency and requests-per-minute limit; live stats appear in the dashboard.
+- **Release & developer tooling**: single-source load-plan resolver (`ai/load_plan.py`), CI workflow (ruff, mypy, version/changelog check, build smoke test, tests), pre-commit hooks, issue/PR templates, `scripts/bump_version.py` for SemVer + CHANGELOG automation, `scripts/build_delta_patch.py`, and opt-in real llama-server end-to-end tests (`DEVROOM_LLAMA_E2E=1`).
 
 ### Fixed
 
+- **Context size is now actually applied as requested**: the context-size bug and the global/per-model pin handling in the load settings are fixed, YaRN extrapolation is enabled automatically when needed, and manual RoPE settings are no longer silently overridden; a mismatch between the requested and actual server context is reported instead of being hidden.
 - **Running a Python file no longer opens DevRoom again**: in the packaged Windows build, **Run Current File** and `python <file>` in the integrated terminal (as well as the agent's `debug_run` tool) now launch a real Python interpreter instead of `DevRoom.exe`, which previously opened a second DevRoom window. DevRoom now finds Python through the `DEVROOM_PYTHON` environment variable, `PATH`, the Windows `py` launcher or common Python install folders, while ignoring the Microsoft Store `WindowsApps` stub.
 - **Automatic update checks no longer get stuck on a stale GitHub cache**: DevRoom now fetches `/releases/latest` unconditionally instead of sending the previously saved ETag. GitHub could return `304 Not Modified` for an old ETag after a new release was published, which made the Updates tab keep saying the app was already on the latest version.
 - **Silent auto-update now actually installs the downloaded update**: the background update helper was started with a Windows flag combination (`DETACHED_PROCESS`) that made PowerShell exit immediately without running the install script, so the new installer was downloaded and verified but never applied. The helper now starts correctly and installs the update when DevRoom closes.
@@ -34,6 +41,7 @@ _Nothing yet — new features and fixes for the next release go here._
 
 - **The agent always stays inside the open project**: relative paths resolve against the project root, every tool rejects paths outside it, and shell commands run inside the project directory.
 - **The agent loop no longer stops at the old 30-step limit**; it keeps working until the task is finished or cancelled.
+- **More predictable model loading**: the optimizer, Model Manager and load settings now share one pure load-plan resolver for effective context, YaRN, memory estimates and llama-server arguments.
 - **Smarter hardware detection and auto-tune**: WMIC output is parsed by column name instead of position, machines with only an integrated GPU are recommended the CPU backend (`ngl 0`), and auto-tune only targets usable GPUs.
 
 ## [0.0.1] - 2026-12-24
@@ -54,6 +62,6 @@ First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · C
 - **Silent auto-update**: DevRoom checks GitHub Releases on startup, downloads the latest installer in the background, verifies its SHA-256 checksum and installs it silently when the app closes (per-user install, no UAC prompt). The release notes are shown once on the first launch of the new version.
 - **Open source**: licensed under GPL-3.0-or-later, free forever — no rebranding, no selling, no closed-source copies (see `NOTICE`).
 
-[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.3...HEAD
-[0.0.3]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.3
+[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.4...HEAD
+[0.0.4]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.4
 [0.0.1]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.1

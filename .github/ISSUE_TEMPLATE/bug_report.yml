@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in DevRoom is broken or behaves unexpectedly.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve DevRoom! Please do **not** paste API keys,
+        tokens or private code. You can attach a diagnostics bundle created from
+        **Help → System Dashboard & Diagnostics… → Save Diagnostics Bundle**.
+  - type: input
+    id: version
+    attributes:
+      label: DevRoom version
+      description: Shown in the title bar or Help → About (e.g. 0.0.4).
+      placeholder: "0.0.4"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install DevRoom?
+      options:
+        - Windows installer (DevRoom-Setup)
+        - Portable build (DevRoom.exe)
+        - Running from source (python main.py)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics / logs
+      description: Paste relevant log lines (already redacted) or drag in a diagnostics zip.
+      render: text
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware (for model loading / speed issues)
+      placeholder: "CPU, RAM, GPU model + VRAM, model file and quantization, context size"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed API keys, tokens and private code from everything I attached.
+          required: true

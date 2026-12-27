@@ -237,6 +237,26 @@ def test_ai_panel_token_meter_shows_used_over_total_and_tone(qapp, tmp_path, mon
         panel.deleteLater()
 
 
+def test_ai_panel_token_meter_follows_live_server_context(qapp, tmp_path, monkeypatch):
+    panel, _tm, _ap = _make_panel(qapp, tmp_path, monkeypatch)
+    try:
+        class _Client:
+            def get_context_size(self):
+                return 2048
+
+        panel.set_client(_Client())
+        assert panel.token_count_label.text() == "0 / 2,048 tokens"
+        # Even if stale usage reports another window, the live /props value wins.
+        panel._on_usage_updated({
+            "used_tokens": 1024, "prompt_tokens": 900, "completion_tokens": 124,
+            "total_tokens": 1024, "context_window": 4096, "estimated": False,
+        })
+        assert panel.token_count_label.text() == "1,024 / 2,048 tokens"
+        assert panel.token_percent_label.text() == "50%"
+    finally:
+        panel.deleteLater()
+
+
 def test_ai_panel_token_meter_estimates_history_and_resets_on_new_chat(qapp, tmp_path, monkeypatch):
     panel, _tm, _ap = _make_panel(qapp, tmp_path, monkeypatch)
     try:

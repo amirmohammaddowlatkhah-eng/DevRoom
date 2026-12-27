@@ -810,22 +810,42 @@ class ModelManagerPanel(QWidget):
     def _on_load_success(self, model_name: str, port: int) -> None:
         path = Path(model_name)
         self._config.set("active_model", str(path))
+        actual_n_ctx = 0
+        requested_n_ctx = 0
+        context_warning = ""
+        fallback_used = False
+        try:
+            srv = get_server()
+            fallback_used = bool(srv.fallback_used)
+            actual_n_ctx = int(getattr(srv, "actual_n_ctx", 0) or 0)
+            requested_n_ctx = int(getattr(srv, "requested_n_ctx", 0) or 0)
+            context_warning = str(getattr(srv, "context_warning", "") or "")
+        except Exception:  # noqa: BLE001
+            pass
         get_bus().publish(
             EventTopic.MODEL_LOADED,
-            {"model_name": str(path), "port": port},
+            {
+                "model_name": str(path),
+                "port": port,
+                "actual_n_ctx": actual_n_ctx,
+                "requested_n_ctx": requested_n_ctx,
+                "context_warning": context_warning,
+            },
             source="model_manager",
         )
         self._loader = None
         self._set_busy(False)
         fallback_note = ""
-        try:
-            if get_server().fallback_used:
-                fallback_note = (
-                    " <span style='color:#f9e2af'>(automatic safer fallback settings were "
-                    "applied and saved for next time)</span>"
-                )
-        except Exception:  # noqa: BLE001
-            pass
+        if fallback_used:
+            fallback_note = (
+                " <span style='color:#f9e2af'>(automatic safer fallback settings were "
+                "applied and saved for next time)</span>"
+            )
+        context_note = ""
+        if context_warning:
+            context_note = (
+                f"<br><span style='color:#ed8796'>⚠ {context_warning}</span>"
+            )
         self.refresh(select_path=path)
         # Reflect any learned/fallback settings back into the Load Settings tab.
         try:
@@ -838,7 +858,7 @@ class ModelManagerPanel(QWidget):
             self._detail_html(
                 rec,
                 f"<span style='color:#a6da95'>✅ Model loaded successfully on port {port}"
-                f"{fallback_note}. The AI assistant is now connected.</span>",
+                f"{fallback_note}. The AI assistant is now connected.</span>{context_note}",
             )
         )
         snap = self._current_attempt_snapshot()

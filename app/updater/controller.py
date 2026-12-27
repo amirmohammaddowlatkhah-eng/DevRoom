@@ -128,10 +128,31 @@ def pending_update() -> Optional[dict[str, Any]]:
 
 
 # ── checking / staging ───────────────────────────────────────────────────
+def _update_channel() -> str:
+    try:
+        from app.config import get_config
+
+        channel = str(get_config().get("update_channel", "stable") or "stable").strip().lower()
+        return channel if channel in ("stable", "beta") else "stable"
+    except Exception:  # noqa: BLE001
+        return "stable"
+
+
+def _record_update_event(kind: str, **data: Any) -> None:
+    try:
+        from app.history import record_event
+
+        record_event(kind, **data)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def check_now(timeout: float = 10.0) -> CheckResponse:
     """Synchronous update check (used by the Settings → Updates tab)."""
     state = reconcile_state()
-    response = fetch_latest_release(state.get("etag"), timeout=timeout)
+    response = fetch_latest_release(
+        state.get("etag"), timeout=timeout, channel=_update_channel()
+    )
     if response.status in ("latest", "not_modified", "update"):
         state["last_check"] = __import__("time").time()
         if response.status == "update" and response.release is not None:
@@ -175,6 +196,23 @@ def download_and_stage(
     if not dest.is_file():
         download_file(release.installer_url, dest, expected_sha, progress=progress)
 
+    # Optional stricter Authenticode check (config: verify_update_signature).
+    try:
+        from app.config import get_config
+        from app.updater.security import verify_update_installer
+
+        require_sig = bool(get_config().get_bool("verify_update_signature", False))
+        if require_sig:
+            verify_update_installer(dest, expected_sha, require_signature=True)
+    except ValueError as exc:
+        log.warning("Refusing update: %s", exc)
+        _record_update_event(
+            "update", action="rejected", version=release.version, reason=str(exc)
+        )
+        return None
+    except Exception:  # noqa: BLE001
+        log.debug("Signature verification skipped", exc_info=True)
+
     state = load_state()
     state["etag"] = etag if etag is not None else state.get("etag")
     state["pending"] = {
@@ -187,6 +225,10 @@ def download_and_stage(
         "staged_at": __import__("time").time(),
     }
     save_state(state)
+    _record_update_event(
+        "update", action="staged", version=release.version,
+        installer=release.installer_name, sha256=expected_sha.lower(),
+    )
     log.info("Update v%s staged; it will be installed silently when DevRoom closes.", release.version)
     return state["pending"]
 
@@ -202,7 +244,7 @@ def _worker() -> None:
         if pending_update() is not None:
             log.info("An update is already staged for the next exit.")
             return
-        response = fetch_latest_release(state.get("etag"))
+        response = fetch_latest_release(state.get("etag"), channel=_update_channel())
         state = load_state()
         state["last_check"] = __import__("time").time()
         if response.etag:

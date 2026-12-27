@@ -65,6 +65,7 @@ from team.media.video import VIDEO_STREAM_CAMERA, VIDEO_STREAM_SCREEN
 from team.presence.follow import get_follow_controller
 from team.presence.tracker import get_presence_tracker
 from team.session import TeamConnectionMode
+from team.session_share import get_session_share_service
 from ui.common.file_icons import file_icon
 from ui.common.icons import (
     make_icon,
@@ -244,6 +245,7 @@ class MainWindow(QMainWindow):
         # Team project sharing + host-shared local AI services.
         self._project_share = get_project_share_service()
         self._ai_share = get_ai_share_service()
+        self._session_share = get_session_share_service()
         self._local_ai_available = False
         self._local_ai_model = ""
         self._remote_ai_client: Optional[LlamaClient] = None
@@ -662,6 +664,26 @@ class MainWindow(QMainWindow):
         model_manager_action.triggered.connect(self._on_open_model_manager)
         ai_menu.addAction(model_manager_action)
 
+        model_hub_action = QAction("Model Hub — Suggested Models…", self)
+        set_icon(model_hub_action, "sparkles", "teal", 15)
+        model_hub_action.setToolTip(
+            "Browse curated local models tagged by capability and required RAM/VRAM, "
+            "with resumable verified downloads."
+        )
+        model_hub_action.triggered.connect(self._on_open_model_hub)
+        ai_menu.addAction(model_hub_action)
+
+        undo_agent_action = QAction("Undo Last Agent Turn", self)
+        set_icon(undo_agent_action, "undo", "warn", 15)
+        undo_agent_action.setToolTip(
+            "Revert every file created, edited, moved, copied or deleted by the "
+            "agent's most recent turn in the open project."
+        )
+        undo_agent_action.triggered.connect(self._on_undo_last_agent_turn)
+        ai_menu.addAction(undo_agent_action)
+
+        ai_menu.addSeparator()
+
         settings_action = QAction("Settings…", self)
         set_icon(settings_action, "settings", None, 15)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -703,6 +725,18 @@ class MainWindow(QMainWindow):
 
         team_menu.addSeparator()
 
+        self.share_chat_action = QAction("Share Current AI Chat with Team", self)
+        set_icon(self.share_chat_action, "share-2", "accent", 15)
+        self.share_chat_action.triggered.connect(self._on_share_ai_chat)
+        team_menu.addAction(self.share_chat_action)
+
+        self.team_chats_action = QAction("Team Shared Chats…", self)
+        set_icon(self.team_chats_action, "message-square", "teal", 15)
+        self.team_chats_action.triggered.connect(self._on_open_team_shared_chats)
+        team_menu.addAction(self.team_chats_action)
+
+        team_menu.addSeparator()
+
         self.leave_team_action = QAction("Leave Team", self)
         set_icon(self.leave_team_action, "log-out", "danger", 15)
         self.leave_team_action.setEnabled(False)
@@ -718,6 +752,26 @@ class MainWindow(QMainWindow):
         # Help menu
         help_menu = menubar.addMenu("&Help")
         set_icon(help_menu, "help-circle", "accent", 15)
+
+        onboarding_action = QAction("First-run Setup Guide…", self)
+        set_icon(onboarding_action, "play-circle", "success", 15)
+        onboarding_action.setToolTip(
+            "Show the setup guide again: hardware summary, recommended models and disk space."
+        )
+        onboarding_action.triggered.connect(self._on_open_onboarding)
+        help_menu.addAction(onboarding_action)
+
+        dashboard_action = QAction("System Dashboard & Diagnostics…", self)
+        set_icon(dashboard_action, "activity", "teal", 15)
+        dashboard_action.setToolTip(
+            "Live system/hardware/AI status, quick benchmark and one-click redacted "
+            "diagnostics bundle export."
+        )
+        dashboard_action.triggered.connect(self._on_open_system_dashboard)
+        help_menu.addAction(dashboard_action)
+
+        help_menu.addSeparator()
+
         about_action = QAction("About DevRoom", self)
         set_icon(about_action, "info", None, 15)
         about_action.triggered.connect(self._on_about)
@@ -1126,6 +1180,15 @@ class MainWindow(QMainWindow):
         self.toggle_team_chat_action.setEnabled(available)
         self.team_chat_action.setEnabled(available)
         self.chat_toolbar_action.setEnabled(available)
+        for attr in ("share_chat_action", "team_chats_action"):
+            action = getattr(self, attr, None)
+            if action is not None:
+                action.setEnabled(available)
+                action.setToolTip(
+                    ""
+                    if available
+                    else "Shared AI chats are available only in a team session"
+                )
         ribbon_btn = getattr(self, "ribbon_chat_btn", None)
         if ribbon_btn is not None:
             ribbon_btn.setEnabled(available)
@@ -1293,9 +1356,11 @@ class MainWindow(QMainWindow):
         try:
             from ai.server_manager import get_server
 
-            port = get_server().port
+            srv = get_server()
+            port = srv.port
             if port:
-                self._ai_client = LlamaClient(f"http://127.0.0.1:{port}")
+                api_key = str(getattr(getattr(srv, "_params", None), "api_key", "") or "")
+                self._ai_client = LlamaClient(f"http://127.0.0.1:{port}", api_key=api_key)
                 logger.info("AI client connected to port %s", port)
             else:
                 self._ai_client = None
@@ -1303,6 +1368,21 @@ class MainWindow(QMainWindow):
             self._ai_client = None
             logger.exception("Failed to connect AI client")
 
+        context_warning = ""
+        try:
+            context_warning = str(event.payload.get("context_warning") or "")
+        except Exception:  # noqa: BLE001
+            context_warning = ""
+        if not context_warning:
+            try:
+                from ai.server_manager import get_server
+
+                context_warning = str(getattr(get_server(), "context_warning", "") or "")
+            except Exception:  # noqa: BLE001
+                context_warning = ""
+        if context_warning:
+            logger.warning("Model context warning: %s", context_warning)
+            self.statusBar().showMessage(f"⚠ {context_warning}", 12000)
         # While the host's shared model is active on a client, keep using it;
         # otherwise switch the panel to the local model that just loaded.
         if not self._ai_share.remote_active:
@@ -1374,7 +1454,8 @@ class MainWindow(QMainWindow):
 
         if remote:
             if enabled and url:
-                self._remote_ai_client = LlamaClient(url)
+                token = str(payload.get("token") or self._ai_share.remote_token or "")
+                self._remote_ai_client = LlamaClient(url, api_key=token)
                 self.status_model.setText(f"Model: {model} (shared by host)")
                 self.ai_panel.set_model_source_text(
                     f"{model} (host)", active=True, using_host=True
@@ -2277,19 +2358,37 @@ class MainWindow(QMainWindow):
 
     def _on_palette_model_loaded(self, model_name: str, port: int) -> None:
         path = Path(model_name)
+        payload = {"model_name": str(path), "port": port}
+        try:
+            from ai.server_manager import get_server
+
+            srv = get_server()
+            payload.update(
+                {
+                    "actual_n_ctx": int(getattr(srv, "actual_n_ctx", 0) or 0),
+                    "requested_n_ctx": int(getattr(srv, "requested_n_ctx", 0) or 0),
+                    "context_warning": str(getattr(srv, "context_warning", "") or ""),
+                }
+            )
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._config.set("active_model", str(path))
             get_bus().publish(
                 EventTopic.MODEL_LOADED,
-                {"model_name": str(path), "port": port},
+                payload,
                 source="command_palette",
             )
         except Exception:  # noqa: BLE001
             logger.exception("Could not register model loaded from command palette")
         self.ai_panel.status_label.setText("")
-        self.statusBar().showMessage(
-            f"Model loaded: {path.stem} (port {port})", 5000
-        )
+        warning = str(payload.get("context_warning") or "")
+        if warning:
+            self.statusBar().showMessage(f"Model loaded: {path.stem} — ⚠ {warning}", 12000)
+        else:
+            self.statusBar().showMessage(
+                f"Model loaded: {path.stem} (port {port})", 5000
+            )
         self._palette_model_cache = None
 
     def _on_palette_model_failed(self, err: str) -> None:
@@ -2880,6 +2979,96 @@ class MainWindow(QMainWindow):
         from ui.widgets.model_manager import ModelManagerDialog
 
         dlg = ModelManagerDialog(self)
+        dlg.exec()
+
+    def _on_open_model_hub(self) -> None:
+        from ui.widgets.pro_tools import ModelHubDialog
+
+        hw = None
+        try:
+            from ai.hardware import detect_hardware
+
+            hw = detect_hardware()
+        except Exception:  # noqa: BLE001
+            hw = None
+        dlg = ModelHubDialog(self, hw=hw)
+        dlg.exec()
+
+    def _on_undo_last_agent_turn(self) -> None:
+        from agent.checkpoints import undo_last_turn
+
+        root = self._workspace_root_or_none()
+        if root is None:
+            QMessageBox.information(
+                self,
+                "Undo Agent Turn",
+                "Open a project folder first; agent checkpoints are stored per project.",
+            )
+            return
+        result = undo_last_turn(root)
+        if result.get("ok"):
+            self.statusBar().showMessage(
+                f"Undid the last agent turn ({result.get('restored', 0)} change(s) reverted).",
+                6000,
+            )
+            get_bus().publish("workspace.changed", {"path": str(root)}, source="agent.undo")
+        else:
+            detail = result.get("error") or "; ".join(result.get("errors") or []) or "Undo failed."
+            QMessageBox.information(self, "Undo Agent Turn", detail)
+
+    def _on_share_ai_chat(self) -> None:
+        if not self._team_manager.state.is_active:
+            self.statusBar().showMessage(
+                "Host or join a team session first to share an AI chat.", 4000
+            )
+            return
+        snapshot = self.ai_panel.current_conversation_snapshot()
+        if not snapshot.get("messages"):
+            QMessageBox.information(
+                self,
+                "Share AI Chat",
+                "The current AI chat is empty — start a conversation first.",
+            )
+            return
+        try:
+            self._session_share.share_current(
+                snapshot.get("title") or "AI chat",
+                snapshot.get("messages") or [],
+                conversation_id=snapshot.get("id") or "",
+            )
+            self.statusBar().showMessage(
+                "Shared the current AI chat with the team (Team → Team Shared Chats).", 5000
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Could not share AI chat")
+            QMessageBox.warning(self, "Share AI Chat", f"Could not share this chat:\n{exc}")
+
+    def _on_open_team_shared_chats(self) -> None:
+        if not self._team_manager.state.is_active:
+            self.statusBar().showMessage(
+                "Host or join a team session first to view shared AI chats.", 4000
+            )
+            return
+        from ui.widgets.pro_tools import TeamSharedChatsDialog
+
+        dlg = TeamSharedChatsDialog(self)
+        dlg.exec()
+        if dlg.imported_any:
+            try:
+                self.ai_panel._reload_history_combo()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_open_onboarding(self) -> None:
+        from ui.widgets.pro_tools import OnboardingDialog
+
+        dlg = OnboardingDialog(self, config=self._config)
+        dlg.exec()
+
+    def _on_open_system_dashboard(self) -> None:
+        from ui.widgets.pro_tools import SystemDashboardDialog
+
+        dlg = SystemDashboardDialog(self, client=self._remote_ai_client or self._ai_client)
         dlg.exec()
 
     def _on_open_settings(self) -> None:

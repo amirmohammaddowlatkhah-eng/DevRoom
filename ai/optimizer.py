@@ -13,6 +13,7 @@ GGUF metadata.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import shlex
 from dataclasses import dataclass, field, fields
@@ -52,6 +53,295 @@ AUTO_HARDWARE_FIELDS: tuple[str, ...] = (
     "moe_cache_mib",
     "swa_full",
 )
+
+
+_TRAIN_CTX_CACHE: dict[tuple[str, int, int], int] = {}
+_TRAIN_CTX_CACHE_LIMIT = 64
+
+# Approximate bytes per KV-cache element for llama.cpp cache types.
+_CACHE_TYPE_BYTES: dict[str, float] = {
+    "f32": 4.0,
+    "f16": 2.0,
+    "bf16": 2.0,
+    "f8_e4m3": 1.0,
+    "q8_0": 1.0625,
+    "q5_0": 0.625,
+    "q5_1": 0.75,
+    "q4_0": 0.5625,
+    "q4_1": 0.625,
+    "iq4_nl": 0.5625,
+}
+
+
+def model_training_context(model_path: Path | str | None) -> int:
+    """Return the GGUF model's native training context (0 when unknown)."""
+    if not model_path:
+        return 0
+    key: tuple[str, int, int] | None = None
+    try:
+        p = Path(model_path)
+        st = p.stat()
+        key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+        if key in _TRAIN_CTX_CACHE:
+            return _TRAIN_CTX_CACHE[key]
+    except Exception:  # noqa: BLE001
+        key = None
+    try:
+        from ai.gguf import inspect_gguf
+
+        info = inspect_gguf(model_path)
+        value = max(0, int(getattr(info, "context_length", 0) or 0))
+    except Exception:  # noqa: BLE001
+        return 0
+    if key is not None:
+        if len(_TRAIN_CTX_CACHE) >= _TRAIN_CTX_CACHE_LIMIT:
+            try:
+                _TRAIN_CTX_CACHE.pop(next(iter(_TRAIN_CTX_CACHE)))
+            except StopIteration:
+                pass
+        _TRAIN_CTX_CACHE[key] = value
+    return value
+
+
+def yarn_scale_for_context(n_ctx: int, train_ctx: int) -> float:
+    """Smallest 3-decimal YaRN scale that lifts ``train_ctx`` to ``n_ctx``."""
+    try:
+        n_ctx = int(n_ctx)
+        train_ctx = int(train_ctx)
+    except (TypeError, ValueError):
+        return 0.0
+    if n_ctx <= 0 or train_ctx <= 0 or n_ctx <= train_ctx:
+        return 0.0
+    return math.ceil((float(n_ctx) / float(train_ctx)) * 1000.0 - 1e-9) / 1000.0
+
+
+@dataclass(frozen=True)
+class ContextCoverage:
+    """How the selected context relates to the model's native limit.
+
+    ``mode`` is one of:
+    - ``model_default``: n_ctx=0 → llama-server uses the model's default context.
+    - ``native``: selected context fits inside the training context.
+    - ``auto_yarn``: n_ctx > training context; YaRN will be enabled automatically.
+    - ``yarn``: manual YaRN scale already covers the selected context.
+    - ``conflict``: manual RoPE / auto-YaRN disabled; llama-server will cap it.
+    - ``unknown``: model metadata unavailable, so no comparison was possible.
+    """
+
+    requested_ctx: int
+    train_ctx: int
+    effective_ctx: int
+    needed_scale: float
+    yarn_scale: float
+    mode: str
+    conflict_reason: str = ""
+
+
+def resolve_context_coverage(
+    params: Any,
+    model_path: Path | str | None = None,
+    *,
+    info: Any = None,
+) -> ContextCoverage:
+    """Resolve requested vs. actually effective context for *params*."""
+    try:
+        n_ctx = int(getattr(params, "n_ctx", 0) or 0)
+    except (TypeError, ValueError):
+        n_ctx = 0
+    rope = str(getattr(params, "rope_scaling", "") or "").strip().lower()
+    try:
+        scale = float(getattr(params, "rope_scale", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        scale = 0.0
+    auto_yarn = bool(getattr(params, "auto_yarn_context", True))
+    train = 0
+    if info is not None:
+        try:
+            train = max(0, int(getattr(info, "context_length", 0) or 0))
+        except (TypeError, ValueError):
+            train = 0
+    elif model_path is not None:
+        train = model_training_context(model_path)
+
+    configured_yarn = scale if rope == "yarn" and scale > 0 else 0.0
+    if train <= 0:
+        effective = n_ctx if n_ctx > 0 else 0
+        return ContextCoverage(
+            n_ctx, 0, effective, 0.0, configured_yarn, "unknown"
+        )
+    if n_ctx <= 0:
+        return ContextCoverage(0, train, train, 0.0, configured_yarn, "model_default")
+    if n_ctx <= train:
+        return ContextCoverage(n_ctx, train, n_ctx, 0.0, configured_yarn, "native")
+
+    needed = yarn_scale_for_context(n_ctx, train)
+    if rope == "yarn" and scale + 1e-9 >= needed:
+        return ContextCoverage(n_ctx, train, n_ctx, needed, scale, "yarn")
+
+    # Explicit non-YaRN RoPE is respected: never silently override a manual
+    # choice. llama-server caps the context (linear scaling does not extend it).
+    if rope in ("linear", "none"):
+        return ContextCoverage(
+            n_ctx,
+            train,
+            train,
+            needed,
+            configured_yarn,
+            "conflict",
+            f"RoPE scaling is manually set to '{rope}'",
+        )
+    if not auto_yarn:
+        effective = min(n_ctx, int(train * max(scale, 1.0))) if rope == "yarn" and scale > 0 else train
+        return ContextCoverage(
+            n_ctx,
+            train,
+            effective,
+            needed,
+            configured_yarn,
+            "conflict",
+            "automatic YaRN context extension is disabled",
+        )
+    # rope is "From model" (empty) or YaRN with no/short scale: auto-extend.
+    return ContextCoverage(n_ctx, train, n_ctx, needed, needed, "auto_yarn")
+
+
+def ensure_context_extrapolation(
+    params: "LlamaParams",
+    model_path: Path | str | None,
+    *,
+    force: bool = False,
+) -> bool:
+    """Make llama-server actually apply an explicit context above the model limit.
+
+    llama-server caps ``-c`` at the model's training context unless YaRN RoPE
+    scaling is enabled. With ``auto_yarn_context`` enabled (default) and no
+    conflicting manual RoPE choice, enable YaRN with the scale needed to cover
+    the selection. Explicit ``linear``/``none`` manual choices are respected
+    (unless *force* is True). Returns True when parameters were changed.
+    """
+    try:
+        coverage = resolve_context_coverage(params, model_path)
+    except Exception:  # noqa: BLE001
+        return False
+    if coverage.mode == "auto_yarn":
+        params.rope_scaling = "yarn"
+        params.rope_scale = coverage.needed_scale
+        return True
+    if force and coverage.mode == "conflict" and coverage.needed_scale > 0:
+        params.rope_scaling = "yarn"
+        params.rope_scale = coverage.needed_scale
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class ContextMemoryEstimate:
+    weights_gb: float = 0.0
+    kv_gb: float = 0.0
+
+    @property
+    def total_gb(self) -> float:
+        return self.weights_gb + self.kv_gb
+
+
+def _cache_type_bytes(cache_type: str) -> float:
+    return _CACHE_TYPE_BYTES.get(str(cache_type or "f16").strip().lower(), 2.0)
+
+
+def usable_memory_for_context(hw: Any) -> float:
+    """Best-effort memory budget (GB) available to weights + KV cache."""
+    try:
+        gpus = list(getattr(hw, "tuning_gpus", []) or [])
+        vram = (
+            max(0.0, float(getattr(hw, "usable_vram_gb", 0.0) or 0.0))
+            if gpus
+            else 0.0
+        )
+        ram = max(0.0, float(getattr(hw, "usable_ram_gb", 0.0) or 0.0))
+        if vram > 0 and ram > 0:
+            return vram + ram * 0.85
+        return vram or ram
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def estimate_context_memory(
+    model_path: Path | str,
+    n_ctx: int,
+    *,
+    cache_type_k: str = "f16",
+    cache_type_v: str = "f16",
+    info: Any = None,
+) -> ContextMemoryEstimate:
+    """Estimate model weights + KV-cache memory for *n_ctx* tokens."""
+    info_obj = info
+    if info_obj is None:
+        try:
+            from ai.gguf import inspect_gguf
+
+            info_obj = inspect_gguf(model_path)
+        except Exception:  # noqa: BLE001
+            info_obj = None
+    params_b = estimate_model_params_b(model_path)
+    try:
+        weights = max(0.0, _model_size_gb(model_path, params_b, info_obj)) * 1.02
+    except Exception:  # noqa: BLE001
+        weights = 0.0
+    bytes_per_elem = (
+        _cache_type_bytes(cache_type_k) + _cache_type_bytes(cache_type_v)
+    ) / 2.0
+    tokens = max(1, int(n_ctx or 0))
+    kv = _estimate_kv_cache_gb(info_obj, tokens, params_b, bytes_per_elem)
+    return ContextMemoryEstimate(weights_gb=weights, kv_gb=max(0.0, kv))
+
+
+def max_context_for_memory(
+    model_path: Path | str,
+    hw: Any,
+    *,
+    cache_type_k: str = "f16",
+    cache_type_v: str = "f16",
+    info: Any = None,
+    allow_extend: bool = True,
+) -> int:
+    """Largest clean (512-multiple) context that should fit in available memory.
+
+    Returns 0 when the memory budget or model metadata cannot be estimated.
+    When *allow_extend* is False the result is capped at the model's training
+    context.
+    """
+    budget = usable_memory_for_context(hw)
+    if budget <= 0:
+        return 0
+    info_obj = info
+    if info_obj is None:
+        try:
+            from ai.gguf import inspect_gguf
+
+            info_obj = inspect_gguf(model_path)
+        except Exception:  # noqa: BLE001
+            info_obj = None
+    params_b = estimate_model_params_b(model_path)
+    try:
+        weights = max(0.0, _model_size_gb(model_path, params_b, info_obj)) * 1.02
+    except Exception:  # noqa: BLE001
+        weights = 0.0
+    bytes_per_elem = (
+        _cache_type_bytes(cache_type_k) + _cache_type_bytes(cache_type_v)
+    ) / 2.0
+    kv_per_token = _estimate_kv_cache_gb(info_obj, 1, params_b, bytes_per_elem)
+    if kv_per_token <= 0:
+        return 0
+    # Keep a 10% safety margin for compute buffers / fragmentation.
+    available = max(0.0, budget * 0.90 - weights)
+    raw = available / kv_per_token
+    fit = max(512, _nice_ctx(raw)) if raw > 0 else 512
+    fit = min(131072, fit)
+    if not allow_extend:
+        train = max(0, int(getattr(info_obj, "context_length", 0) or 0))
+        if train > 0:
+            fit = min(fit, max(512, train - (train % 512) if train >= 512 else train))
+    return max(512, fit)
 
 
 @dataclass
@@ -114,6 +404,7 @@ class LlamaParams:
 
     # ── Context / RoPE / YaRN ────────────────────────────────────────────
     rope_scaling: str = ""              # "" | none | linear | yarn
+    auto_yarn_context: bool = True      # auto-enable YaRN when n_ctx > training ctx
     rope_scale: float = 0.0
     rope_freq_base: float = 0.0
     rope_freq_scale: float = 0.0
@@ -307,6 +598,12 @@ class LlamaParams:
     def to_cli_args(self, model_path: Path | str) -> list[str]:
         args: list[str] = ["-m", str(model_path)]
         p = self
+        # llama-server caps -c at the model's training context unless YaRN
+        # scaling lifts it; make sure a selected larger context is applied.
+        try:
+            ensure_context_extrapolation(p, model_path)
+        except Exception:  # noqa: BLE001
+            pass
 
         def add(flag: str, value: Any) -> None:
             args.append(flag)
@@ -840,6 +1137,16 @@ class LlamaParams:
                     continue
                 setattr(params, f.name, val)
 
+        # Secret store fallback: an API key saved via Settings/secret storage is
+        # used when config.json does not carry a plaintext value.
+        if not str(params.api_key or "").strip():
+            try:
+                from app.secrets import get_secret
+
+                params.api_key = get_secret("llama_api_key", "") or params.api_key
+            except Exception:  # noqa: BLE001
+                pass
+
         # Auto-optimize overrides the hardware-tuned fields when enabled, and
         # the architecture preset applies model-specific defaults on top.
         # Per-field locks (pins) exempt individual fields from both.
@@ -910,6 +1217,20 @@ class LlamaParams:
                 except (TypeError, ValueError):
                     continue
                 setattr(params, name, value)
+        if model_path is not None:
+            # Single source of truth for effective context/RoPE resolution.
+            try:
+                from ai.load_plan import resolve_load_plan
+
+                resolved = resolve_load_plan(params, model_path, hw=hw).resolved_params
+                if resolved is not None:
+                    params.rope_scaling = resolved.rope_scaling
+                    params.rope_scale = resolved.rope_scale
+            except Exception:  # noqa: BLE001
+                try:
+                    ensure_context_extrapolation(params, model_path)
+                except Exception:  # noqa: BLE001
+                    pass
         return params
 
     @staticmethod

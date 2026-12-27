@@ -20,12 +20,14 @@ from typing import Optional
 import requests
 
 from ai.hardware import HardwareProfile
+from ai.load_plan import resolve_load_plan
 from ai.load_progress import get_load_tracker
 from ai.optimizer import (
     AUTO_HARDWARE_FIELDS,
     LlamaParams,
     build_fallback_attempts,
     hardware_tuned_params,
+    resolve_context_coverage,
     resolve_pinned_fields,
 )
 from app.config import get_config
@@ -146,6 +148,9 @@ class LlamaServer:
         self._last_command: list[str] = []
         self._fallback_used: bool = False
         self._attempt_count: int = 0
+        self._actual_n_ctx: int = 0
+        self._requested_n_ctx: int = 0
+        self._context_warning: str = ""
 
     @property
     def port(self) -> Optional[int]:
@@ -155,6 +160,21 @@ class LlamaServer:
     def fallback_used(self) -> bool:
         """True if the running server needed safer fallback settings to start."""
         return self._fallback_used
+
+    @property
+    def actual_n_ctx(self) -> int:
+        """Real context size reported by llama-server /props (0 if unknown)."""
+        return self._actual_n_ctx
+
+    @property
+    def requested_n_ctx(self) -> int:
+        """Context size requested for the running attempt (0 = model default)."""
+        return self._requested_n_ctx
+
+    @property
+    def context_warning(self) -> str:
+        """Non-empty when llama-server's real context differs from the request."""
+        return self._context_warning
 
     @property
     def attempt_count(self) -> int:
@@ -407,6 +427,14 @@ class LlamaServer:
         use_configured_port: bool = True,
     ) -> None:
         """Spawn one llama-server process and wait until it is healthy."""
+        # Resolve effective context / YaRN once through the pure load plan so
+        # the launched command matches what the UI preview and history report.
+        try:
+            resolved_plan = resolve_load_plan(params, model, hw=hw)
+            if resolved_plan.resolved_params is not None:
+                params = resolved_plan.resolved_params
+        except Exception:  # noqa: BLE001
+            logger.debug("Load plan resolution failed; using tuned params", exc_info=True)
         exe = _exe_for_backend(backend)
         if exe is None:
             # AMD target: Vulkan is primary, CPU is the safe fallback.
@@ -491,8 +519,12 @@ class LlamaServer:
             self._model_path = model
             self._backend = backend
             self._params = params
+            self._actual_n_ctx = 0
+            self._requested_n_ctx = int(getattr(params, "n_ctx", 0) or 0)
+            self._context_warning = ""
 
             self._wait_until_healthy()
+            self._verify_context(model, params)
         except ServerError as exc:
             try:
                 tracker.fail(str(exc))
@@ -505,6 +537,8 @@ class LlamaServer:
             raise ServerError("Internal error: no port assigned.")
         deadline = time.time() + SERVER_START_TIMEOUT
         url = f"http://127.0.0.1:{self._port}/health"
+        api_key = str(getattr(self._params, "api_key", "") or "").strip()
+        health_headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         tracker = get_load_tracker()
         tail = _LogTail(self._log_path)
 
@@ -534,7 +568,10 @@ class LlamaServer:
                     pass
                 raise ServerError(msg)
             try:
-                r = requests.get(url, timeout=1)
+                if health_headers:
+                    r = requests.get(url, headers=health_headers, timeout=1)
+                else:
+                    r = requests.get(url, timeout=1)
                 if r.status_code == 200:
                     pump(flush=True)
                     logger.info("llama-server is healthy on port %s", self._port)
@@ -566,6 +603,66 @@ class LlamaServer:
         self.stop()
         raise ServerError(msg)
 
+    def _verify_context(self, model: Path, params: LlamaParams) -> None:
+        """Read the real context from /props and flag a UI/request mismatch."""
+        self._actual_n_ctx = 0
+        self._requested_n_ctx = int(getattr(params, "n_ctx", 0) or 0)
+        self._context_warning = ""
+        if not self._port:
+            return
+        actual = 0
+        try:
+            from ai.client import LlamaClient
+
+            client = LlamaClient(
+                f"http://127.0.0.1:{self._port}",
+                api_key=str(getattr(params, "api_key", "") or ""),
+            )
+            for _ in range(3):
+                actual = int(client.get_context_size(timeout=2.0) or 0)
+                if actual > 0:
+                    break
+                time.sleep(0.15)
+        except Exception:  # noqa: BLE001
+            actual = 0
+        self._actual_n_ctx = actual
+        expected = 0
+        try:
+            plan = resolve_load_plan(params, model)
+            expected = plan.requested_n_ctx if plan.requested_n_ctx > 0 else plan.train_ctx
+        except Exception:  # noqa: BLE001
+            expected = self._requested_n_ctx
+        if actual > 0 and expected > 0 and actual != expected:
+            self._context_warning = (
+                f"Requested context {expected:,} tokens, but llama-server is actually "
+                f"running with {actual:,} tokens. Check the Context size / RoPE (YaRN) "
+                f"settings; the token meter and compaction follow the real "
+                f"{actual:,}-token context."
+            )
+            logger.warning(
+                "Context mismatch for %s: requested %s, llama-server reports %s",
+                model,
+                expected,
+                actual,
+            )
+        elif actual > 0:
+            logger.info("llama-server context verified: %d tokens", actual)
+        try:
+            from app.history import record_event
+
+            record_event(
+                "model_load",
+                model=str(model),
+                port=int(self._port or 0),
+                requested_n_ctx=int(expected or self._requested_n_ctx or 0),
+                actual_n_ctx=int(actual or 0),
+                warning=self._context_warning,
+                fallback_used=bool(self._fallback_used),
+                command=list(self._last_command or []),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     def _cleanup_after_crash(self) -> None:
         if self._proc:
             try:
@@ -574,11 +671,16 @@ class LlamaServer:
                 pass
         self._proc = None
         self._port = None
+        self._actual_n_ctx = 0
+        self._context_warning = ""
         self._close_server_log()
 
     def stop(self) -> None:
         """Stop the server gracefully."""
         if self._proc is None:
+            self._actual_n_ctx = 0
+            self._requested_n_ctx = 0
+            self._context_warning = ""
             self._close_server_log()
             try:
                 if get_load_tracker().is_active:
@@ -597,6 +699,9 @@ class LlamaServer:
         finally:
             self._proc = None
             self._port = None
+            self._actual_n_ctx = 0
+            self._requested_n_ctx = 0
+            self._context_warning = ""
             self._close_server_log()
             logger.info("llama-server stopped.")
 

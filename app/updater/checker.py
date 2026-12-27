@@ -97,45 +97,72 @@ def _pick_installer(assets: list[dict], version: str) -> tuple[Optional[dict], O
     return installer, checksums
 
 
-def fetch_latest_release(etag: Optional[str] = None, timeout: float = 10.0) -> CheckResponse:
-    """Fetch ``/releases/latest`` and decide whether an update is available.
+def fetch_latest_release(
+    etag: Optional[str] = None,
+    timeout: float = 10.0,
+    *,
+    channel: str = "stable",
+) -> CheckResponse:
+    """Fetch the newest release and decide whether an update is available.
 
-    The request is always unconditional.  GitHub's ETag for this endpoint has
-    been observed to stay the same after a new release is published, so a
-    conditional request with an old cached ETag gets ``304 Not Modified`` even
-    though ``/releases/latest`` now points at a newer version.  ``etag`` is
-    kept only for API compatibility; it is never sent as ``If-None-Match``.
+    ``stable`` uses ``/releases/latest`` and ignores pre-releases.  ``beta``
+    reads the releases list and accepts the newest pre-release as well.  The
+    request is always unconditional: GitHub's ETag for the latest endpoint has
+    been observed to stay the same after a new release is published.
     """
+    beta = str(channel or "stable").strip().lower() in ("beta", "nightly", "prerelease")
+    data: Optional[dict] = None
+    new_etag: Optional[str] = etag
     try:
         session = _session()
-        response = session.get(GITHUB_LATEST_API, headers=None, timeout=timeout)
+        if beta:
+            url = GITHUB_LATEST_API.rsplit("/latest", 1)[0]
+            response = session.get(url, headers=None, timeout=timeout)
+        else:
+            response = session.get(GITHUB_LATEST_API, headers=None, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 — network errors are expected (offline)
         log.info("Update check skipped (network error): %s", exc)
         return CheckResponse(status="error", error=str(exc))
 
-    if response.status_code == 304:
-        # Should not happen for an unconditional request; never report a stale
-        # cache as "up to date".
-        log.warning("Update check got an unexpected HTTP 304.")
-        return CheckResponse(
-            status="error", http_status=304, error="Unexpected HTTP 304 Not Modified"
-        )
-    if response.status_code == 404:
-        # No published release yet — treat as "up to date".
-        return CheckResponse(status="latest", http_status=404)
-    if response.status_code != 200:
-        log.info("Update check failed: HTTP %s", response.status_code)
-        return CheckResponse(
-            status="error", http_status=response.status_code, error=f"HTTP {response.status_code}"
-        )
+    if beta and response.status_code == 200:
+        try:
+            raw = response.json()
+        except Exception as exc:  # noqa: BLE001
+            return CheckResponse(status="error", error=f"Invalid JSON: {exc}")
+        if isinstance(raw, list):
+            candidates = [
+                item for item in raw
+                if isinstance(item, dict) and not item.get("draft")
+            ]
+            data = candidates[0] if candidates else None
+        elif isinstance(raw, dict):
+            data = raw
+        if data is None:
+            return CheckResponse(status="latest", etag=None, http_status=200)
+        new_etag = None
+    else:
+        if response.status_code == 304:
+            # Should not happen for an unconditional request; never report a
+            # stale cache as "up to date".
+            log.warning("Update check got an unexpected HTTP 304.")
+            return CheckResponse(
+                status="error", http_status=304, error="Unexpected HTTP 304 Not Modified"
+            )
+        if response.status_code == 404:
+            # No published release yet — treat as "up to date".
+            return CheckResponse(status="latest", http_status=404)
+        if response.status_code != 200:
+            log.info("Update check failed: HTTP %s", response.status_code)
+            return CheckResponse(
+                status="error", http_status=response.status_code, error=f"HTTP {response.status_code}"
+            )
+        try:
+            data = response.json()
+        except Exception as exc:  # noqa: BLE001
+            return CheckResponse(status="error", error=f"Invalid JSON: {exc}")
+        new_etag = response.headers.get("ETag") or etag
 
-    try:
-        data = response.json()
-    except Exception as exc:  # noqa: BLE001
-        return CheckResponse(status="error", error=f"Invalid JSON: {exc}")
-
-    new_etag = response.headers.get("ETag") or etag
-    if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+    if not isinstance(data, dict) or data.get("draft") or (data.get("prerelease") and not beta):
         return CheckResponse(status="latest", etag=new_etag, http_status=200)
 
     tag = str(data.get("tag_name") or "").strip()

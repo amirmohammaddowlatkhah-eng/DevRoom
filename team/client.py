@@ -401,6 +401,22 @@ class TeamClientLink:
         self._on_state_changed(TeamConnectionMode.OFFLINE, "Could not reconnect to host.")
         return False
 
+    def reconnect_now(self) -> bool:
+        """User-triggered immediate reconnect attempt using the saved session params."""
+        if not self._host_ip or not self._port:
+            return False
+        self._stop_event.clear()
+        self._close_socket_only()
+        ok = self._try_reconnect()
+        if ok and (self._recv_thread is None or not self._recv_thread.is_alive()):
+            self._recv_thread = threading.Thread(
+                target=self._io_loop,
+                name="DevRoom-Team-ClientIO",
+                daemon=True,
+            )
+            self._recv_thread.start()
+        return ok
+
     def _dispatch_incoming(self, raw_line: bytes) -> bool:
         try:
             env = parse_message(raw_line)
