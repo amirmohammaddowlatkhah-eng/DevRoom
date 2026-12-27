@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -41,11 +41,15 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
+    QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
+    QPushButton,
     QTextEdit,
     QToolTip,
     QVBoxLayout,
@@ -322,6 +326,7 @@ class WordCompletionPopup(QFrame):
                 label += f"    — {detail}"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, word)
+            item.setData(Qt.ItemDataRole.UserRole + 1, kind)
             self.list_widget.addItem(item)
 
         if self.list_widget.count() > 0:
@@ -346,6 +351,169 @@ class WordCompletionPopup(QFrame):
         if word:
             self.completion_selected.emit(word)
             self.hide()
+
+
+class FindReplaceBar(QFrame):
+    """Compact floating Find/Replace overlay anchored inside the editor."""
+
+    changed = Signal()
+    next_requested = Signal()
+    prev_requested = Signal()
+    replace_requested = Signal()
+    replace_all_requested = Signal()
+    closed = Signal()
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("editorFindBar")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 6, 8, 6)
+        root.setSpacing(5)
+
+        find_row = QHBoxLayout()
+        find_row.setSpacing(4)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Find in file…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(lambda _text: self.changed.emit())
+        self.search_edit.installEventFilter(self)
+        find_row.addWidget(self.search_edit, 1)
+
+        self.match_label = QLabel("0/0")
+        self.match_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.match_label.setMinimumWidth(52)
+        find_row.addWidget(self.match_label)
+
+        self.prev_btn = QPushButton("↑")
+        self.prev_btn.setToolTip("Previous match (Shift+F3)")
+        self.prev_btn.setFixedWidth(28)
+        self.prev_btn.clicked.connect(self.prev_requested.emit)
+        find_row.addWidget(self.prev_btn)
+
+        self.next_btn = QPushButton("↓")
+        self.next_btn.setToolTip("Next match (F3)")
+        self.next_btn.setFixedWidth(28)
+        self.next_btn.clicked.connect(self.next_requested.emit)
+        find_row.addWidget(self.next_btn)
+
+        self.case_cb = QCheckBox("Aa")
+        self.case_cb.setToolTip("Match case")
+        self.case_cb.toggled.connect(lambda _checked: self.changed.emit())
+        find_row.addWidget(self.case_cb)
+
+        self.word_cb = QCheckBox("W")
+        self.word_cb.setToolTip("Whole word")
+        self.word_cb.toggled.connect(lambda _checked: self.changed.emit())
+        find_row.addWidget(self.word_cb)
+
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setToolTip("Close (Esc)")
+        self.close_btn.setFixedWidth(28)
+        self.close_btn.clicked.connect(self.closed.emit)
+        find_row.addWidget(self.close_btn)
+        root.addLayout(find_row)
+
+        self.replace_row_widget = QWidget()
+        replace_row = QHBoxLayout(self.replace_row_widget)
+        replace_row.setContentsMargins(0, 0, 0, 0)
+        replace_row.setSpacing(4)
+        self.replace_edit = QLineEdit()
+        self.replace_edit.setPlaceholderText("Replace with…")
+        self.replace_edit.installEventFilter(self)
+        replace_row.addWidget(self.replace_edit, 1)
+        self.replace_btn = QPushButton("Replace")
+        self.replace_btn.setToolTip("Replace current match (Enter)")
+        self.replace_btn.clicked.connect(self.replace_requested.emit)
+        replace_row.addWidget(self.replace_btn)
+        self.replace_all_btn = QPushButton("All")
+        self.replace_all_btn.setToolTip("Replace all matches")
+        self.replace_all_btn.clicked.connect(self.replace_all_requested.emit)
+        replace_row.addWidget(self.replace_all_btn)
+        self.replace_row_widget.setVisible(False)
+        root.addWidget(self.replace_row_widget)
+        self.hide()
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            mods = event.modifiers()
+            if key == Qt.Key.Key_Escape:
+                self.closed.emit()
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if watched is self.search_edit:
+                    if mods & Qt.KeyboardModifier.ShiftModifier:
+                        self.prev_requested.emit()
+                    else:
+                        self.next_requested.emit()
+                elif watched is self.replace_edit:
+                    self.replace_requested.emit()
+                return True
+        return super().eventFilter(watched, event)
+
+    def open(self, mode: str = "find", seed: str = "") -> None:
+        self.replace_row_widget.setVisible(mode == "replace")
+        if seed:
+            self.search_edit.blockSignals(True)
+            self.search_edit.setText(seed)
+            self.search_edit.blockSignals(False)
+        self.show()
+        self.raise_()
+        self.adjustSize()
+        self.search_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search_edit.selectAll()
+
+    def query(self) -> str:
+        return self.search_edit.text()
+
+    def replacement(self) -> str:
+        return self.replace_edit.text()
+
+    def match_case(self) -> bool:
+        return self.case_cb.isChecked()
+
+    def whole_word(self) -> bool:
+        return self.word_cb.isChecked()
+
+    def set_counts(self, current: int, total: int) -> None:
+        self.match_label.setText("0/0" if total <= 0 else f"{current}/{total}")
+
+    def apply_theme(self, colors: dict[str, str] | None = None) -> None:
+        colors = colors or active_colors()
+        self.setStyleSheet(
+            "QFrame#editorFindBar {"
+            f"  background-color: {colors['bg']};"
+            f"  border: 1px solid {colors['border']};"
+            "  border-radius: 8px;"
+            "}"
+            "QLineEdit {"
+            f"  background-color: {colors['base']};"
+            f"  color: {colors['text']};"
+            f"  border: 1px solid {colors['border']};"
+            "  border-radius: 5px;"
+            "  padding: 4px 6px;"
+            "  selection-background-color: " + colors["button"] + ";"
+            "  selection-color: " + colors["selection_fg"] + ";"
+            "}"
+            "QLineEdit:focus {"
+            f"  border: 1px solid {colors['accent']};"
+            "}"
+            "QPushButton {"
+            f"  background-color: {colors['button']};"
+            f"  color: {colors['text']};"
+            f"  border: 1px solid {colors['border']};"
+            "  border-radius: 5px;"
+            "  padding: 3px 7px;"
+            "}"
+            "QPushButton:hover {"
+            f"  border: 1px solid {colors['accent']};"
+            "}"
+            "QCheckBox, QLabel {"
+            f"  color: {colors['dim']};"
+            "  font-size: 11px;"
+            "}"
+        )
 
 
 class LineNumberArea(QWidget):
@@ -541,6 +709,18 @@ class EditorWidget(QPlainTextEdit):
         self._line_number_area = LineNumberArea(self)
         self._autosave_timer = QTimer(self)
         self._autosave_timer.timeout.connect(self._on_autosave_timeout)
+
+        # Inline find/replace overlay
+        self._find_matches: list[tuple[int, int]] = []
+        self._find_index = -1
+        self._suspend_find_refresh = False
+        self._find_bar = FindReplaceBar(self)
+        self._find_bar.changed.connect(self._on_find_options_changed)
+        self._find_bar.next_requested.connect(lambda: self._find_step(1))
+        self._find_bar.prev_requested.connect(lambda: self._find_step(-1))
+        self._find_bar.replace_requested.connect(self._replace_current_match)
+        self._find_bar.replace_all_requested.connect(self._replace_all_matches)
+        self._find_bar.closed.connect(self._close_find_bar)
         self._setup_editor()
         self.setMouseTracking(True)
 
@@ -646,6 +826,10 @@ class EditorWidget(QPlainTextEdit):
         self.setPalette(palette)
         try:
             self._completer_popup.apply_theme(colors)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._find_bar.apply_theme(colors)
         except Exception:  # noqa: BLE001
             pass
         if self._highlighter is not None:
@@ -894,6 +1078,20 @@ class EditorWidget(QPlainTextEdit):
             return
         super().mouseReleaseEvent(event)
 
+    def contextMenuEvent(self, event) -> None:
+        self._completer_popup.hide()
+        menu = self.createStandardContextMenu(event.pos())
+        menu.addSeparator()
+        menu.addAction("Find…\tCtrl+F", lambda: self._open_find_bar("find"))
+        menu.addAction("Replace…\tCtrl+H", lambda: self._open_find_bar("replace"))
+        menu.addSeparator()
+        menu.addAction("Toggle Comment\tCtrl+/", self.toggle_comment)
+        menu.addAction("Duplicate Line\tCtrl+D", self.duplicate_lines)
+        menu.addAction("Move Line Up\tAlt+Up", lambda: self.move_lines(-1))
+        menu.addAction("Move Line Down\tAlt+Down", lambda: self.move_lines(1))
+        menu.addAction("Delete Line\tCtrl+Shift+K", self.delete_lines)
+        menu.exec(event.globalPos())
+
     # ── Word-level IntelliSense Popup (VS Code style) ────────────────────
     def _current_word_prefix(self) -> str:
         cursor = self.textCursor()
@@ -994,9 +1192,196 @@ class EditorWidget(QPlainTextEdit):
                 len(prefix),
             )
         cursor.insertText(word)
+        item = self._completer_popup.list_widget.currentItem()
+        kind = (
+            str(item.data(Qt.ItemDataRole.UserRole + 1) or "")
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == word
+            else ""
+        )
+        if (
+            kind == "function"
+            and get_config().get_bool("editor_auto_close_pairs", True)
+            and self.document().characterAt(cursor.position()) != "("
+        ):
+            cursor.insertText("()")
+            cursor.movePosition(QTextCursor.MoveOperation.Left)
         self.setTextCursor(cursor)
         self._completer_popup.hide()
         self.clear_ghost_text()
+
+    # ── Inline Find & Replace ────────────────────────────────────────────
+    def _position_find_bar(self) -> None:
+        bar = getattr(self, "_find_bar", None)
+        if bar is None or bar.isHidden():
+            return
+        bar.adjustSize()
+        viewport = self.viewport().geometry()
+        available = max(240, viewport.width() - 24)
+        width = min(max(bar.sizeHint().width(), 360), available)
+        bar.resize(width, bar.sizeHint().height())
+        x = max(viewport.left() + 8, viewport.right() - width - 10)
+        bar.move(x, viewport.top() + 8)
+        bar.raise_()
+
+    def _on_find_options_changed(self) -> None:
+        if self._find_bar.isVisibleTo(self):
+            self._update_find_matches(select=True)
+
+    def _find_pattern(self) -> Optional[re.Pattern[str]]:
+        query = self._find_bar.query()
+        if not query:
+            return None
+        escaped = re.escape(query)
+        if self._find_bar.whole_word():
+            escaped = rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])"
+        flags = 0 if self._find_bar.match_case() else re.IGNORECASE
+        try:
+            return re.compile(escaped, flags)
+        except re.error:
+            return None
+
+    def _update_find_matches(self, select: bool = True) -> None:
+        if not self._find_bar.isVisibleTo(self):
+            return
+        pattern = self._find_pattern()
+        matches: list[tuple[int, int]] = []
+        if pattern is not None:
+            text = self.toPlainText()
+            matches = [
+                (match.start(), match.end())
+                for match in pattern.finditer(text)
+                if match.end() > match.start()
+            ]
+        self._find_matches = matches
+        if not matches:
+            self._find_index = -1
+            self._find_bar.set_counts(0, 0)
+            self._refresh_extra_selections()
+            return
+        if select:
+            cursor = self.textCursor()
+            anchor = cursor.selectionStart() if cursor.hasSelection() else cursor.position()
+            index = next(
+                (i for i, (start, _end) in enumerate(matches) if start >= anchor), 0
+            )
+            self._select_find_match(index)
+        else:
+            if self._find_index >= len(matches):
+                self._find_index = -1
+            current = self._find_index + 1 if self._find_index >= 0 else 0
+            self._find_bar.set_counts(current, len(matches))
+            self._refresh_extra_selections()
+
+    def _select_find_match(self, index: int) -> None:
+        if not self._find_matches:
+            return
+        index %= len(self._find_matches)
+        self._find_index = index
+        start, end = self._find_matches[index]
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+        self._find_bar.set_counts(index + 1, len(self._find_matches))
+        self._refresh_extra_selections()
+
+    def _find_step(self, delta: int) -> None:
+        if not self._find_bar.isVisibleTo(self):
+            self._open_find_bar("find")
+            return
+        if not self._find_matches:
+            self._update_find_matches(select=False)
+            if not self._find_matches:
+                self._find_bar.set_counts(0, 0)
+                return
+            self._select_find_match(0 if delta > 0 else len(self._find_matches) - 1)
+            return
+        if self._find_index < 0:
+            self._select_find_match(0 if delta > 0 else len(self._find_matches) - 1)
+        else:
+            self._select_find_match(self._find_index + delta)
+
+    def _open_find_bar(self, mode: str = "find", seed: Optional[str] = None) -> None:
+        self._completer_popup.hide()
+        self.clear_ghost_text()
+        if seed is None:
+            selected = self.textCursor().selectedText().replace("\u2029", "\n")
+            if selected and "\n" not in selected:
+                seed = selected
+        self._find_bar.open(mode, seed or "")
+        self._position_find_bar()
+        self._update_find_matches(select=True)
+
+    def _close_find_bar(self) -> None:
+        if not self._find_bar.isVisibleTo(self):
+            return
+        self._find_bar.hide()
+        self._find_matches = []
+        self._find_index = -1
+        self._refresh_extra_selections()
+        self.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def _replace_current_match(self) -> None:
+        if not self._find_bar.isVisibleTo(self) or self.isReadOnly():
+            return
+        if not self._find_matches:
+            self._update_find_matches(select=True)
+            if not self._find_matches:
+                return
+        if self._find_index < 0 or self._find_index >= len(self._find_matches):
+            self._select_find_match(0)
+        start, end = self._find_matches[self._find_index]
+        replacement = self._find_bar.replacement()
+        self._suspend_find_refresh = True
+        try:
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            cursor.beginEditBlock()
+            cursor.insertText(replacement)
+            cursor.endEditBlock()
+        finally:
+            self._suspend_find_refresh = False
+        anchor = start + len(replacement)
+        self._find_index = -1
+        self._find_matches = []
+        self._update_find_matches(select=False)
+        if self._find_matches:
+            index = next(
+                (i for i, (match_start, _match_end) in enumerate(self._find_matches)
+                 if match_start >= anchor),
+                0,
+            )
+            self._select_find_match(index)
+        else:
+            self._refresh_extra_selections()
+
+    def _replace_all_matches(self) -> None:
+        if not self._find_bar.isVisibleTo(self) or self.isReadOnly():
+            return
+        pattern = self._find_pattern()
+        if pattern is None:
+            return
+        replacement = self._find_bar.replacement()
+        text = self.toPlainText()
+        new_text, count = pattern.subn(lambda _match: replacement, text)
+        if count <= 0 or new_text == text:
+            return
+        scroll_value = self.verticalScrollBar().value()
+        self._suspend_find_refresh = True
+        try:
+            cursor = QTextCursor(self.document())
+            cursor.beginEditBlock()
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(new_text)
+            cursor.endEditBlock()
+        finally:
+            self._suspend_find_refresh = False
+        self._find_index = -1
+        self._update_find_matches(select=True)
+        self.verticalScrollBar().setValue(scroll_value)
+        self._find_bar.match_label.setToolTip(f"Replaced {count} occurrence(s)")
 
     # ── Smart Editing Helpers ────────────────────────────────────────────
     def _attribute_partial(self) -> Optional[str]:
@@ -1344,6 +1729,50 @@ class EditorWidget(QPlainTextEdit):
             cursor.setPosition(pos)
         self.setTextCursor(cursor)
 
+    def _dedent_for_closing_bracket(self, char: str) -> bool:
+        """Dedent a whitespace-only line to match its opening bracket's line."""
+        cursor = self.textCursor()
+        if cursor.hasSelection() or char not in _CLOSE_BRACKETS:
+            return False
+        block = cursor.block()
+        line_before = block.text()[:cursor.columnNumber()]
+        if line_before.strip():
+            return False
+        pos = cursor.position()
+        text = self.toPlainText()
+        opener = _CLOSE_BRACKETS[char]
+        depth = 1
+        match_pos = -1
+        lower = max(0, pos - 200000)
+        for index in range(pos - 1, lower - 1, -1):
+            current = text[index]
+            if current == char:
+                depth += 1
+            elif current == opener:
+                depth -= 1
+                if depth == 0:
+                    match_pos = index
+                    break
+        if match_pos < 0:
+            return False
+        opener_block = self.document().findBlock(match_pos)
+        if not opener_block.isValid():
+            return False
+        opener_text = opener_block.text()
+        target_indent = opener_text[:len(opener_text) - len(opener_text.lstrip(" \t"))]
+        if target_indent == line_before:
+            return False
+        edit = QTextCursor(block)
+        edit.setPosition(block.position())
+        edit.setPosition(
+            block.position() + len(line_before), QTextCursor.MoveMode.KeepAnchor
+        )
+        edit.insertText(target_indent)
+        new_cursor = QTextCursor(self.document())
+        new_cursor.setPosition(block.position() + len(target_indent))
+        self.setTextCursor(new_cursor)
+        return True
+
     def _skip_closing_char(self, char: str) -> bool:
         """Type over an auto-inserted closing bracket/quote instead of duplicating it."""
         cursor = self.textCursor()
@@ -1517,6 +1946,7 @@ class EditorWidget(QPlainTextEdit):
         self._line_number_area.setGeometry(
             QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height())
         )
+        self._position_find_bar()
 
     def paint_line_number_area(self, event: QPaintEvent) -> None:
         colors = active_colors()
@@ -1792,6 +2222,25 @@ class EditorWidget(QPlainTextEdit):
                     if occurrences >= 400:
                         break
 
+        # Find/Replace matches (all matches subtle, current match stronger)
+        if self._find_bar.isVisibleTo(self) and self._find_matches:
+            search_tint = QColor(colors["warn"])
+            search_tint.setAlpha(90)
+            current_tint = QColor(colors["warn"])
+            current_tint.setAlpha(170)
+            for index, (start, end) in enumerate(self._find_matches[:1000]):
+                search_sel = QTextEdit.ExtraSelection()
+                search_sel.format.setBackground(
+                    QColor(current_tint if index == self._find_index else search_tint)
+                )
+                if index == self._find_index:
+                    search_sel.format.setFontWeight(QFont.Weight.Bold)
+                sc = QTextCursor(self.document())
+                sc.setPosition(start)
+                sc.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                search_sel.cursor = sc
+                extra_selections.append(search_sel)
+
         self.setExtraSelections(extra_selections)
 
     # ── Content & Persistence ────────────────────────────────────────────
@@ -1853,6 +2302,8 @@ class EditorWidget(QPlainTextEdit):
         self._is_editing_active = True
         self._editing_idle_timer.start()
         self._broadcast_presence_cursor()
+        if not self._suspend_find_refresh and self._find_bar.isVisibleTo(self):
+            self._update_find_matches(select=False)
 
     def _emit_modified(self) -> None:
         self.modified_changed.emit(self.document().isModified())
@@ -1895,6 +2346,17 @@ class EditorWidget(QPlainTextEdit):
         # Manual IntelliSense trigger (Ctrl+Space)
         if key == Qt.Key.Key_Space and (mods & Qt.KeyboardModifier.ControlModifier):
             self._trigger_word_completion(force=True)
+            return
+
+        # Inline Find & Replace shortcuts
+        if key == Qt.Key.Key_F and (mods & Qt.KeyboardModifier.ControlModifier):
+            self._open_find_bar("find")
+            return
+        if key == Qt.Key.Key_H and (mods & Qt.KeyboardModifier.ControlModifier):
+            self._open_find_bar("replace")
+            return
+        if key == Qt.Key.Key_F3:
+            self._find_step(-1 if (mods & Qt.KeyboardModifier.ShiftModifier) else 1)
             return
 
         # Line editing shortcuts (VS Code / Sublime style)
@@ -1955,6 +2417,11 @@ class EditorWidget(QPlainTextEdit):
             self.clear_ghost_text()
             return
 
+        # Esc closes the inline Find/Replace bar
+        if key == Qt.Key.Key_Escape and self._find_bar.isVisibleTo(self):
+            self._close_find_bar()
+            return
+
         # Smart Home toggles to first non-whitespace / column 0
         if key == Qt.Key.Key_Home and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
             self._completer_popup.hide()
@@ -2001,6 +2468,18 @@ class EditorWidget(QPlainTextEdit):
             self.textCursor().insertText(" " * indent)
             return
 
+        if (
+            key in (Qt.Key.Key_ParenRight, Qt.Key.Key_BracketRight, Qt.Key.Key_BraceRight)
+            and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
+            and get_config().get_bool("editor_auto_indent", True)
+        ):
+            closing_char = {
+                Qt.Key.Key_ParenRight: ")",
+                Qt.Key.Key_BracketRight: "]",
+                Qt.Key.Key_BraceRight: "}",
+            }[Qt.Key(key)]
+            self._dedent_for_closing_bracket(closing_char)
+
         closing_keys = {
             Qt.Key.Key_ParenRight: ")",
             Qt.Key.Key_BracketRight: "]",
@@ -2012,7 +2491,7 @@ class EditorWidget(QPlainTextEdit):
             key in closing_keys
             and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
             and get_config().get_bool("editor_auto_close_pairs", True)
-            and self._skip_closing_char(closing_keys[key])
+            and self._skip_closing_char(closing_keys[Qt.Key(key)])
         ):
             self._completer_popup.hide()
             return
@@ -2030,7 +2509,7 @@ class EditorWidget(QPlainTextEdit):
             and get_config().get_bool("editor_auto_close_pairs", True)
         ):
             self._completer_popup.hide()
-            open_ch, close_ch = pairs[key]
+            open_ch, close_ch = pairs[Qt.Key(key)]
             cursor = self.textCursor()
             if cursor.hasSelection():
                 selected = cursor.selectedText()
