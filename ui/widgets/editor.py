@@ -8,6 +8,9 @@ Features:
 - Inline AI Trigger support (Ctrl+I on any selection or line)
 - Live Team Presence: renders remote teammates' colored cursors, selection highlights,
   and name badges without interfering with local editing or AI features.
+- Smart editing: attribute-aware completion, bracket matching/occurrence highlights,
+  smart Enter/Home, pair skipping/deletion, block indent/outdent, comment toggle,
+  duplicate/move/delete line and smart Home/End navigation.
 """
 from __future__ import annotations
 
@@ -70,6 +73,17 @@ from ui.theme_manager import active_colors, active_touch_mode
 logger = logging.getLogger(__name__)
 
 _WORD_PREFIX_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)$")
+_ATTR_CONTEXT_RE = re.compile(
+    r"(?:[A-Za-z_][A-Za-z0-9_]*|[\)\]\"'])\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)?$"
+)
+_PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
+_OPEN_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+_CLOSE_BRACKETS = {")": "(", "]": "[", "}": "{"}
+_ALL_BRACKETS = set(_OPEN_BRACKETS) | set(_CLOSE_BRACKETS)
+_C_LIKE_SUFFIXES = {
+    ".c", ".cc", ".cpp", ".cs", ".css", ".go", ".h", ".hpp", ".java", ".js",
+    ".jsx", ".kt", ".rs", ".scss", ".swift", ".ts", ".tsx",
+}
 
 
 def _python_context_at(source: str, pos: int) -> str:
@@ -155,8 +169,7 @@ class DiagnosticItem:
 
 
 def _pick_font_family() -> str:
-    db = QFontDatabase()
-    families = set(db.families())
+    families = set(QFontDatabase.families())
     for name in [EDITOR_FONT_FAMILY] + EDITOR_FONT_FALLBACKS:
         if name in families:
             return name
@@ -187,7 +200,6 @@ class PythonHighlighter(QSyntaxHighlighter):
             Token.Operator: colors["teal"],
             Token.Punctuation: colors["text"],
         }
-        self._formats = {}
         for token, color in token_colors.items():
             fmt = QTextCharFormat()
             fmt.setForeground(QColor(color))
@@ -934,6 +946,12 @@ class EditorWidget(QPlainTextEdit):
             self._completer_popup.hide()
             return
 
+        attr_partial = self._attribute_partial()
+        if attr_partial is not None:
+            if not self._show_attribute_completions(attr_partial, force):
+                self._completer_popup.hide()
+            return
+
         prefix = self._current_word_prefix()
         if not force and len(prefix) < 1:
             self._completer_popup.hide()
@@ -979,6 +997,452 @@ class EditorWidget(QPlainTextEdit):
         self.setTextCursor(cursor)
         self._completer_popup.hide()
         self.clear_ghost_text()
+
+    # ── Smart Editing Helpers ────────────────────────────────────────────
+    def _attribute_partial(self) -> Optional[str]:
+        """Return the partial attribute after ``expr.`` or ``None`` outside one."""
+        cursor = self.textCursor()
+        line_before = cursor.block().text()[:cursor.columnNumber()]
+        stripped = line_before.lstrip()
+        if stripped.startswith("from ") and len(stripped.split()) >= 2:
+            if stripped.split()[1].startswith("."):
+                return None
+        match = _ATTR_CONTEXT_RE.search(line_before)
+        return (match.group(1) or "") if match else None
+
+    def _show_attribute_completions(self, partial: str, force: bool = False) -> bool:
+        """Show Jedi attribute/member completions for ``object.<partial>``."""
+        items: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        low = partial.lower()
+        try:
+            import jedi
+
+            cursor = self.textCursor()
+            script = jedi.Script(code=self.toPlainText(), path=str(self.file_path))
+            for completion in script.complete(
+                cursor.blockNumber() + 1, cursor.columnNumber()
+            ):
+                name = completion.name
+                if name.startswith("__") or name in seen:
+                    continue
+                if low and not name.lower().startswith(low):
+                    continue
+                kind = completion.type if completion.type in (
+                    "function", "class", "module", "param", "keyword",
+                ) else "variable"
+                seen.add(name)
+                items.append((name, kind, completion.description or kind))
+                if len(items) >= 30:
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        if not items and partial:
+            for word, kind, detail in self._collect_local_symbols():
+                if word.lower().startswith(low) and word != partial and word not in seen:
+                    seen.add(word)
+                    items.append((word, kind, detail))
+                if len(items) >= 30:
+                    break
+        if not items:
+            return False
+        self._completer_popup.set_items(items)
+        crect = self.cursorRect()
+        above_y = crect.top() - self._completer_popup.height() - 4
+        local_pos = (
+            QPoint(crect.left(), above_y)
+            if above_y >= 0
+            else QPoint(crect.left(), crect.bottom() + 4)
+        )
+        self._completer_popup.move(self.viewport().mapToGlobal(local_pos))
+        self._completer_popup.show()
+        return True
+
+    def _selected_block_range(self) -> tuple[int, int]:
+        """First and last document block touched by the current selection."""
+        cursor = self.textCursor()
+        start_block = self.document().findBlock(cursor.selectionStart())
+        start = start_block.blockNumber() if start_block.isValid() else cursor.blockNumber()
+        if not cursor.hasSelection():
+            return start, start
+        end_cursor = QTextCursor(self.document())
+        end_cursor.setPosition(cursor.selectionEnd())
+        end_block = end_cursor.block()
+        if end_cursor.columnNumber() == 0 and end_block.blockNumber() > start:
+            end_block = end_block.previous()
+        return start, end_block.blockNumber() if end_block.isValid() else start
+
+    def _select_block_range(self, start: int, end: int) -> None:
+        doc = self.document()
+        first = doc.findBlockByNumber(start)
+        last = doc.findBlockByNumber(end)
+        if not first.isValid() or not last.isValid():
+            return
+        cursor = QTextCursor(first)
+        cursor.setPosition(
+            last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor
+        )
+        self.setTextCursor(cursor)
+
+    def _line_comment_token(self) -> str:
+        return "//" if self.file_path.suffix.lower() in _C_LIKE_SUFFIXES else "#"
+
+    def toggle_comment(self) -> None:
+        """Comment or uncomment the current line / selected lines."""
+        doc = self.document()
+        cursor = self.textCursor()
+        had_selection = cursor.hasSelection()
+        saved_col = cursor.columnNumber()
+        start, end = self._selected_block_range()
+        blocks = [
+            block for block in (doc.findBlockByNumber(i) for i in range(start, end + 1))
+            if block.isValid()
+        ]
+        if not blocks:
+            return
+        token = self._line_comment_token()
+        non_empty = [block for block in blocks if block.text().strip()]
+        targets = non_empty or blocks
+        all_commented = all(
+            block.text().lstrip().startswith(token) for block in targets
+        )
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        for block in targets:
+            text = block.text()
+            indent = len(text) - len(text.lstrip(" \t"))
+            c = QTextCursor(block)
+            if all_commented:
+                idx = text.find(token, indent)
+                if idx == -1:
+                    continue
+                remove = len(token)
+                if idx + remove < len(text) and text[idx + remove] == " ":
+                    remove += 1
+                c.setPosition(block.position() + idx)
+                c.setPosition(block.position() + idx + remove, QTextCursor.MoveMode.KeepAnchor)
+                c.removeSelectedText()
+            else:
+                c.setPosition(block.position() + indent)
+                c.insertText(token + " ")
+        edit.endEditBlock()
+        if had_selection:
+            self._select_block_range(start, end)
+        else:
+            block = doc.findBlockByNumber(start)
+            if block.isValid():
+                c = QTextCursor(block)
+                c.setPosition(block.position() + min(saved_col, len(block.text())))
+                self.setTextCursor(c)
+
+    def _indent_selected_lines(self) -> bool:
+        if not self.textCursor().hasSelection():
+            return False
+        start, end = self._selected_block_range()
+        pad = " " * self._editor_tab_size()
+        doc = self.document()
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        for index in range(start, end + 1):
+            block = doc.findBlockByNumber(index)
+            if block.isValid():
+                QTextCursor(block).insertText(pad)
+        edit.endEditBlock()
+        self._select_block_range(start, end)
+        return True
+
+    def _outdent_selected_lines(self) -> bool:
+        cursor = self.textCursor()
+        had_selection = cursor.hasSelection()
+        start, end = self._selected_block_range()
+        tab_size = self._editor_tab_size()
+        doc = self.document()
+        removed: dict[int, int] = {}
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        for index in range(start, end + 1):
+            block = doc.findBlockByNumber(index)
+            if not block.isValid():
+                continue
+            text = block.text()
+            count = 0
+            while count < tab_size and count < len(text) and text[count] == " ":
+                count += 1
+            if count == 0 and text.startswith("\t"):
+                count = 1
+            if count:
+                c = QTextCursor(block)
+                c.setPosition(block.position())
+                c.setPosition(block.position() + count, QTextCursor.MoveMode.KeepAnchor)
+                c.removeSelectedText()
+                removed[index] = count
+        edit.endEditBlock()
+        if had_selection:
+            self._select_block_range(start, end)
+        else:
+            block = doc.findBlockByNumber(start)
+            if block.isValid():
+                col = max(0, cursor.columnNumber() - removed.get(start, 0))
+                c = QTextCursor(block)
+                c.setPosition(block.position() + min(col, len(block.text())))
+                self.setTextCursor(c)
+        return bool(removed)
+
+    def duplicate_lines(self) -> None:
+        """Duplicate the current line or selected lines directly below."""
+        cursor = self.textCursor()
+        had_selection = cursor.hasSelection()
+        saved_col = cursor.columnNumber()
+        start, end = self._selected_block_range()
+        doc = self.document()
+        first = doc.findBlockByNumber(start)
+        last = doc.findBlockByNumber(end)
+        if not first.isValid() or not last.isValid():
+            return
+        selection = QTextCursor(doc)
+        selection.setPosition(first.position())
+        selection.setPosition(
+            last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor
+        )
+        text = selection.selectedText().replace("\u2029", "\n")
+        edit = QTextCursor(doc)
+        edit.setPosition(last.position() + len(last.text()))
+        edit.beginEditBlock()
+        edit.insertText("\n" + text)
+        edit.endEditBlock()
+        new_start = end + 1
+        new_end = end + (end - start + 1)
+        if had_selection:
+            self._select_block_range(new_start, new_end)
+        else:
+            block = doc.findBlockByNumber(new_start)
+            if block.isValid():
+                c = QTextCursor(block)
+                c.setPosition(block.position() + min(saved_col, len(block.text())))
+                self.setTextCursor(c)
+
+    def delete_lines(self) -> None:
+        """Delete the current line or every selected line."""
+        start, end = self._selected_block_range()
+        doc = self.document()
+        first = doc.findBlockByNumber(start)
+        last = doc.findBlockByNumber(end)
+        if not first.isValid() or not last.isValid():
+            return
+        edit = QTextCursor(doc)
+        if last.next().isValid():
+            edit.setPosition(first.position())
+            edit.setPosition(last.next().position(), QTextCursor.MoveMode.KeepAnchor)
+        elif first.previous().isValid():
+            edit.setPosition(first.previous().position() + len(first.previous().text()))
+            edit.setPosition(last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor)
+        else:
+            edit.setPosition(first.position())
+            edit.setPosition(last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor)
+        edit.beginEditBlock()
+        edit.removeSelectedText()
+        edit.endEditBlock()
+        block = doc.findBlockByNumber(min(start, max(0, doc.blockCount() - 1)))
+        if block.isValid():
+            c = QTextCursor(block)
+            c.setPosition(block.position() + len(block.text()) - len(block.text().lstrip(" \t")))
+            self.setTextCursor(c)
+
+    def move_lines(self, direction: int) -> bool:
+        """Move the current line or selected lines up (``-1``) or down (``+1``)."""
+        start, end = self._selected_block_range()
+        doc = self.document()
+        if direction < 0 and start == 0:
+            return False
+        if direction > 0 and end >= doc.blockCount() - 1:
+            return False
+        cursor = self.textCursor()
+        had_selection = cursor.hasSelection()
+        first = doc.findBlockByNumber(start)
+        last = doc.findBlockByNumber(end)
+        if not first.isValid() or not last.isValid():
+            return False
+        start_col = max(0, cursor.selectionStart() - first.position())
+        end_col = min(cursor.selectionEnd() - last.position(), len(last.text()))
+        selection = QTextCursor(doc)
+        selection.setPosition(first.position())
+        selection.setPosition(
+            last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor
+        )
+        text = selection.selectedText().replace("\u2029", "\n")
+        if direction < 0:
+            other = first.previous()
+            region_first, region_last = other, last
+            replacement = text + "\n" + other.text()
+            new_start, new_end = start - 1, end - 1
+        else:
+            other = last.next()
+            region_first, region_last = first, other
+            replacement = other.text() + "\n" + text
+            new_start, new_end = start + 1, end + 1
+        edit = QTextCursor(doc)
+        edit.setPosition(region_first.position())
+        edit.setPosition(
+            region_last.position() + len(region_last.text()),
+            QTextCursor.MoveMode.KeepAnchor,
+        )
+        edit.beginEditBlock()
+        edit.insertText(replacement)
+        edit.endEditBlock()
+        new_first = doc.findBlockByNumber(new_start)
+        new_last = doc.findBlockByNumber(new_end)
+        if not new_first.isValid() or not new_last.isValid():
+            return True
+        c = QTextCursor(new_first)
+        if had_selection:
+            c.setPosition(new_first.position() + min(start_col, len(new_first.text())))
+            c.setPosition(
+                new_last.position() + min(end_col, len(new_last.text())),
+                QTextCursor.MoveMode.KeepAnchor,
+            )
+        else:
+            c.setPosition(new_first.position() + min(start_col, len(new_first.text())))
+        self.setTextCursor(c)
+        return True
+
+    def _handle_enter_inside_pair(self, tab_size: int) -> bool:
+        """Split ``(|)`` / ``[|]`` / ``{|}`` into an indented block on Enter."""
+        cursor = self.textCursor()
+        if cursor.hasSelection() or self._cursor_context() != "code":
+            return False
+        block_text = cursor.block().text()
+        col = cursor.columnNumber()
+        if col <= 0 or col >= len(block_text):
+            return False
+        if _OPEN_BRACKETS.get(block_text[col - 1]) != block_text[col]:
+            return False
+        indent = len(block_text) - len(block_text.lstrip(" \t"))
+        inner = " " * (indent + tab_size)
+        outer = " " * indent
+        cursor.beginEditBlock()
+        cursor.insertText("\n" + inner + "\n" + outer)
+        cursor.movePosition(QTextCursor.MoveOperation.Up)
+        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+        cursor.endEditBlock()
+        self.setTextCursor(cursor)
+        return True
+
+    def _handle_smart_home(self, extend: bool) -> None:
+        """Home toggles between column 0 and the first non-whitespace character."""
+        cursor = self.textCursor()
+        block = cursor.block()
+        text = block.text()
+        indent = len(text) - len(text.lstrip(" \t"))
+        column = cursor.columnNumber()
+        target = 0 if column == indent else indent
+        if target == column:
+            return
+        pos = block.position() + target
+        if extend:
+            cursor.setPosition(pos, QTextCursor.MoveMode.KeepAnchor)
+        else:
+            cursor.setPosition(pos)
+        self.setTextCursor(cursor)
+
+    def _skip_closing_char(self, char: str) -> bool:
+        """Type over an auto-inserted closing bracket/quote instead of duplicating it."""
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            return False
+        pos = cursor.position()
+        if self.document().characterAt(pos) != char:
+            return False
+        cursor.movePosition(QTextCursor.MoveOperation.Right)
+        self.setTextCursor(cursor)
+        return True
+
+    def _delete_empty_pair(self) -> bool:
+        """Backspace a freshly auto-inserted pair such as ``()`` or ``""``."""
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            return False
+        pos = cursor.position()
+        if pos <= 0 or pos >= self.document().characterCount() - 1:
+            return False
+        before = self.document().characterAt(pos - 1)
+        after = self.document().characterAt(pos)
+        if _PAIRS.get(before) != after:
+            return False
+        cursor.setPosition(pos - 1)
+        cursor.setPosition(pos + 1, QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        self.setTextCursor(cursor)
+        return True
+
+    def _matching_bracket_positions(self) -> list[int]:
+        """Positions of a bracket pair next to the caret, if both exist."""
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            return []
+        pos = cursor.position()
+        doc = self.document()
+        right = doc.characterAt(pos) if pos < doc.characterCount() - 1 else ""
+        left = doc.characterAt(pos - 1) if pos > 0 else ""
+        if left not in _ALL_BRACKETS and right not in _ALL_BRACKETS:
+            return []
+        text = self.toPlainText()
+        candidates: list[tuple[int, str]] = []
+        if pos < len(text) and (text[pos] in _OPEN_BRACKETS or text[pos] in _CLOSE_BRACKETS):
+            candidates.append((pos, text[pos]))
+        if pos > 0 and (text[pos - 1] in _OPEN_BRACKETS or text[pos - 1] in _CLOSE_BRACKETS):
+            candidates.append((pos - 1, text[pos - 1]))
+        for index, char in candidates:
+            if char in _CLOSE_BRACKETS:
+                opener = _CLOSE_BRACKETS[char]
+                depth = 1
+                lower = max(0, index - 200000)
+                for i in range(index - 1, lower - 1, -1):
+                    if text[i] == char:
+                        depth += 1
+                    elif text[i] == opener:
+                        depth -= 1
+                        if depth == 0:
+                            return [i, index]
+            else:
+                closer = _OPEN_BRACKETS[char]
+                depth = 1
+                upper = min(len(text), index + 200000)
+                for i in range(index + 1, upper):
+                    if text[i] == char:
+                        depth += 1
+                    elif text[i] == closer:
+                        depth -= 1
+                        if depth == 0:
+                            return [index, i]
+        return []
+
+    def _word_under_cursor(self) -> tuple[str, int, int]:
+        """Return the identifier under the caret and its column span."""
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            return "", -1, -1
+        block_text = cursor.block().text()
+        col = cursor.columnNumber()
+        if not block_text:
+            return "", -1, -1
+
+        def is_word_char(ch: str) -> bool:
+            return ch.isalnum() or ch == "_"
+
+        start = col
+        end = col
+        if start > 0 and is_word_char(block_text[start - 1]):
+            end = start
+        elif not (start < len(block_text) and is_word_char(block_text[start])):
+            return "", -1, -1
+        while start > 0 and is_word_char(block_text[start - 1]):
+            start -= 1
+        while end < len(block_text) and is_word_char(block_text[end]):
+            end += 1
+        word = block_text[start:end]
+        if len(word) < 2:
+            return "", -1, -1
+        return word, start, end
 
     # ── AI Debug Line-by-Line Animation ──────────────────────────────────
     def start_debug_scan_animation(self) -> None:
@@ -1287,6 +1751,47 @@ class EditorWidget(QPlainTextEdit):
             err_sel.cursor = c
             extra_selections.append(err_sel)
 
+        # Matching bracket highlight around the caret
+        bracket_matches = self._matching_bracket_positions()
+        if len(bracket_matches) == 2:
+            bracket_tint = QColor(colors["accent"])
+            bracket_tint.setAlpha(90)
+            for pos in bracket_matches:
+                bm = QTextEdit.ExtraSelection()
+                bm.format.setBackground(bracket_tint)
+                bm.format.setFontWeight(QFont.Weight.Bold)
+                bc = QTextCursor(self.document())
+                bc.setPosition(pos)
+                bc.setPosition(pos + 1, QTextCursor.MoveMode.KeepAnchor)
+                bm.cursor = bc
+                extra_selections.append(bm)
+
+        # Subtle highlight for other occurrences of the identifier under the caret
+        word, word_start, _word_end = self._word_under_cursor()
+        if word:
+            document_text = self.toPlainText()
+            if len(document_text) <= 400_000:
+                current_abs = self.textCursor().block().position() + word_start
+                occurrence_tint = QColor(colors["accent"])
+                occurrence_tint.setAlpha(42)
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_]){re.escape(word)}(?![A-Za-z0-9_])"
+                )
+                occurrences = 0
+                for match in pattern.finditer(document_text):
+                    if match.start() == current_abs:
+                        continue
+                    occ = QTextEdit.ExtraSelection()
+                    occ.format.setBackground(QColor(occurrence_tint))
+                    oc = QTextCursor(self.document())
+                    oc.setPosition(match.start())
+                    oc.setPosition(match.end(), QTextCursor.MoveMode.KeepAnchor)
+                    occ.cursor = oc
+                    extra_selections.append(occ)
+                    occurrences += 1
+                    if occurrences >= 400:
+                        break
+
         self.setExtraSelections(extra_selections)
 
     # ── Content & Persistence ────────────────────────────────────────────
@@ -1392,6 +1897,32 @@ class EditorWidget(QPlainTextEdit):
             self._trigger_word_completion(force=True)
             return
 
+        # Line editing shortcuts (VS Code / Sublime style)
+        if key == Qt.Key.Key_Slash and (mods & Qt.KeyboardModifier.ControlModifier):
+            self._completer_popup.hide()
+            self.toggle_comment()
+            return
+        if key == Qt.Key.Key_D and (mods & Qt.KeyboardModifier.ControlModifier):
+            self._completer_popup.hide()
+            self.duplicate_lines()
+            return
+        if (
+            key == Qt.Key.Key_K
+            and (mods & Qt.KeyboardModifier.ControlModifier)
+            and (mods & Qt.KeyboardModifier.ShiftModifier)
+        ):
+            self._completer_popup.hide()
+            self.delete_lines()
+            return
+        if (
+            key in (Qt.Key.Key_Up, Qt.Key.Key_Down)
+            and (mods & Qt.KeyboardModifier.AltModifier)
+            and not (mods & Qt.KeyboardModifier.ControlModifier)
+        ):
+            self._completer_popup.hide()
+            self.move_lines(-1 if key == Qt.Key.Key_Up else 1)
+            return
+
         # Alt+Tab always accepts AI Ghost Text even if word popup is open
         if key == Qt.Key.Key_Tab and (mods & Qt.KeyboardModifier.AltModifier) and self._ghost_text:
             self._accept_ghost_text()
@@ -1424,6 +1955,12 @@ class EditorWidget(QPlainTextEdit):
             self.clear_ghost_text()
             return
 
+        # Smart Home toggles to first non-whitespace / column 0
+        if key == Qt.Key.Key_Home and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            self._completer_popup.hide()
+            self._handle_smart_home(bool(mods & Qt.KeyboardModifier.ShiftModifier))
+            return
+
         if key == Qt.Key.Key_Backspace and not mods:
             cursor = self.textCursor()
             if not cursor.hasSelection():
@@ -1437,6 +1974,11 @@ class EditorWidget(QPlainTextEdit):
                     )
                     cursor.removeSelectedText()
                     return
+            if (
+                get_config().get_bool("editor_auto_close_pairs", True)
+                and self._delete_empty_pair()
+            ):
+                return
 
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not mods:
             self._completer_popup.hide()
@@ -1444,14 +1986,35 @@ class EditorWidget(QPlainTextEdit):
             if not get_config().get_bool("editor_auto_indent", True):
                 super().keyPressEvent(event)
                 return
+            if self._handle_enter_inside_pair(tab_size):
+                return
             cursor = self.textCursor()
             block_text = cursor.block().text()
             indent = len(block_text) - len(block_text.lstrip())
-            if block_text.rstrip().endswith(":"):
+            stripped = block_text.rstrip()
+            if (stripped.endswith(":") and self._cursor_context() == "code") or stripped.endswith(
+                ("(", "[", "{")
+            ):
                 indent += tab_size
 
             super().keyPressEvent(event)
             self.textCursor().insertText(" " * indent)
+            return
+
+        closing_keys = {
+            Qt.Key.Key_ParenRight: ")",
+            Qt.Key.Key_BracketRight: "]",
+            Qt.Key.Key_BraceRight: "}",
+            Qt.Key.Key_QuoteDbl: '"',
+            Qt.Key.Key_Apostrophe: "'",
+        }
+        if (
+            key in closing_keys
+            and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
+            and get_config().get_bool("editor_auto_close_pairs", True)
+            and self._skip_closing_char(closing_keys[key])
+        ):
+            self._completer_popup.hide()
             return
 
         pairs = {
@@ -1478,6 +2041,14 @@ class EditorWidget(QPlainTextEdit):
                 self.setTextCursor(cursor)
             return
 
+        if key == Qt.Key.Key_Tab and mods == Qt.KeyboardModifier.ShiftModifier:
+            self._outdent_selected_lines()
+            return
+
+        if key == Qt.Key.Key_Tab and not mods and self.textCursor().hasSelection():
+            self._indent_selected_lines()
+            return
+
         if key == Qt.Key.Key_Tab and not mods:
             self.textCursor().insertText(" " * tab_size)
             return
@@ -1485,7 +2056,7 @@ class EditorWidget(QPlainTextEdit):
         super().keyPressEvent(event)
 
         txt = event.text()
-        if txt and (txt.isalnum() or txt == "_") and self._cursor_context() == "code":
+        if txt and (txt.isalnum() or txt in ("_", ".")) and self._cursor_context() == "code":
             self._complete_timer.start()
         elif key == Qt.Key.Key_Backspace and self._cursor_context() == "code":
             if self._current_word_prefix():

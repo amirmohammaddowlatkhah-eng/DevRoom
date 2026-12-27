@@ -17,6 +17,7 @@ Release body, and the updater reads it from there).
 - **Safer and smarter update offer**: release notes can be previewed inline before installing, the security line shows SHA-256 + Windows Authenticode status, and modified existing files are auto-saved before the update restart (new unsaved files pause the restart inline so nothing is lost).
 - **Update reminders and retry**: **Remind Me Later** snoozes a version for 24 hours, **Skip This Version** hides it from automatic offers (with **Install Anyway** on a later manual check), mandatory releases omit those options, and failures offer inline **Try Again** plus a **View Update Log** shortcut.
 - **Duplicate-download avoidance**: already staged/verified installers for the same version are reused, and optional delta patch assets are detected and reported while the verified full installer remains the silent-install path.
+- **Smarter commercial-grade editor**: attribute-aware IntelliSense after `.` (Jedi + local fallback), bracket-pair and identifier-occurrence highlights, smart Enter inside `()[]{}` and after block openers, closing-bracket/quote type-over, empty-pair Backspace, multi-line Tab/Shift+Tab indent/outdent, smart Home, and line editing shortcuts (`Ctrl+/` comment, `Ctrl+D` duplicate, `Alt+↑/↓` move, `Ctrl+Shift+K` delete). Existing editor behavior is preserved; changes are additive.
 
 ## [0.0.5] - 2026-12-27
 
