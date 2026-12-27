@@ -19,6 +19,7 @@ Release body, and the updater reads it from there).
 - **Duplicate-download avoidance**: already staged/verified installers for the same version are reused, and optional delta patch assets are detected and reported while the verified full installer remains the silent-install path.
 - **Smarter commercial-grade editor**: attribute-aware IntelliSense after `.` (Jedi + local fallback), bracket-pair and identifier-occurrence highlights, smart Enter inside `()[]{}` and after block openers, closing-bracket/quote type-over, empty-pair Backspace, multi-line Tab/Shift+Tab indent/outdent, smart Home, and line editing shortcuts (`Ctrl+/` comment, `Ctrl+D` duplicate, `Alt+↑/↓` move, `Ctrl+Shift+K` delete). Existing editor behavior is preserved; changes are additive.
 - **Inline find/replace and editor polish**: a floating Find/Replace overlay (`Ctrl+F`, `Ctrl+H`, `F3`/`Shift+F3`, match case, whole word, Replace and Replace All) highlights every match, the editor right-click menu adds Find/Replace and line operations, function completions insert `()` automatically, and typing a closing bracket dedents to its opening bracket's indentation.
+- **Parameter hints (signature help)**: typing `(` or `,` inside a Python call shows a floating Jedi-powered signature popup with the active parameter highlighted, parameter/overload indicators, `Ctrl+Shift+Space` to cycle overloads, and `Esc` to dismiss. It also handles unfinished single-line or multiline calls and appears automatically after accepting a function completion.
 
 ## [0.0.5] - 2026-12-27
 

@@ -11,17 +11,24 @@ Features:
 - Smart editing: attribute-aware completion, bracket matching/occurrence highlights,
   smart Enter/Home, pair skipping/deletion, block indent/outdent, comment toggle,
   duplicate/move/delete line and smart Home/End navigation.
+- Parameter hints: Jedi-powered signature help with active-parameter highlighting,
+  unfinished-call fallback and overload cycling (Ctrl+Shift+Space).
+- Inline Find/Replace overlay (Ctrl+F / Ctrl+H) with match-case, whole-word,
+  live match counts, match highlights and Replace/Replace All.
 """
 from __future__ import annotations
 
 import ast
 import builtins
+import html
+import io
 import keyword
 import logging
 import re
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -88,6 +95,7 @@ _C_LIKE_SUFFIXES = {
     ".c", ".cc", ".cpp", ".cs", ".css", ".go", ".h", ".hpp", ".java", ".js",
     ".jsx", ".kt", ".rs", ".scss", ".swift", ".ts", ".tsx",
 }
+_PYTHON_SUFFIXES = {".py", ".pyw", ".pyi"}
 
 
 def _python_context_at(source: str, pos: int) -> str:
@@ -170,6 +178,22 @@ class DiagnosticItem:
     end_col: int       # 0-based
     message: str
     severity: str = "error"
+
+
+def _unclosed_paren_depth(source: str) -> int:
+    """Count unmatched ``(`` in partial Python code before the caret."""
+    depth = 0
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type != tokenize.OP:
+                continue
+            if token.string == "(":
+                depth += 1
+            elif token.string == ")":
+                depth = max(0, depth - 1)
+    except (tokenize.TokenError, IndentationError):
+        pass
+    return depth
 
 
 def _pick_font_family() -> str:
@@ -351,6 +375,62 @@ class WordCompletionPopup(QFrame):
         if word:
             self.completion_selected.emit(word)
             self.hide()
+
+
+class SignatureHelpPopup(QFrame):
+    """VS Code-style parameter hints shown while typing a function call."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setObjectName("signatureHelpPopup")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 6)
+        layout.setSpacing(2)
+
+        self.signature_lbl = QLabel()
+        self.signature_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.signature_lbl.setWordWrap(True)
+        self.signature_lbl.setMaximumWidth(640)
+        layout.addWidget(self.signature_lbl)
+
+        self.hint_lbl = QLabel()
+        self.hint_lbl.setWordWrap(True)
+        self.hint_lbl.setMaximumWidth(640)
+        layout.addWidget(self.hint_lbl)
+        self.apply_theme()
+
+    def apply_theme(self, colors: dict[str, str] | None = None) -> None:
+        colors = colors or active_colors()
+        self.setStyleSheet(
+            "QFrame#signatureHelpPopup {"
+            f"  background-color: {colors['bg']};"
+            f"  border: 1px solid {colors['border']};"
+            "  border-radius: 8px;"
+            "}"
+        )
+        self.signature_lbl.setStyleSheet(
+            "QLabel {"
+            "  background: transparent;"
+            f"  color: {colors['text']};"
+            "  font-family: 'Cascadia Code', 'Consolas', monospace;"
+            "  font-size: 12px;"
+            "}"
+        )
+        self.hint_lbl.setStyleSheet(
+            "QLabel {"
+            "  background: transparent;"
+            f"  color: {colors['dim']};"
+            "  font-size: 10px;"
+            "}"
+        )
+
+    def show_signature(self, signature_html: str, hint: str) -> None:
+        self.signature_lbl.setText(signature_html)
+        self.hint_lbl.setText(hint)
+        self.hint_lbl.setVisible(bool(hint))
+        self.show()
+        self.raise_()
 
 
 class FindReplaceBar(QFrame):
@@ -692,6 +772,15 @@ class EditorWidget(QPlainTextEdit):
         self._complete_timer.setInterval(120)
         self._complete_timer.timeout.connect(self._trigger_word_completion)
 
+        # Parameter hints (signature help) popup
+        self._signature_overloads: list[tuple[str, int, int]] = []
+        self._signature_cycle = 0
+        self._signature_popup = SignatureHelpPopup(self)
+        self._signature_timer = QTimer(self)
+        self._signature_timer.setSingleShot(True)
+        self._signature_timer.setInterval(160)
+        self._signature_timer.timeout.connect(self._update_signature_help)
+
         # Team presence idle timer (switches Editing -> Opened after 2.5s pause)
         self._editing_idle_timer = QTimer(self)
         self._editing_idle_timer.setSingleShot(True)
@@ -832,6 +921,10 @@ class EditorWidget(QPlainTextEdit):
             self._find_bar.apply_theme(colors)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            self._signature_popup.apply_theme(colors)
+        except Exception:  # noqa: BLE001
+            pass
         if self._highlighter is not None:
             self._highlighter.apply_theme()
         self._refresh_extra_selections()
@@ -896,6 +989,7 @@ class EditorWidget(QPlainTextEdit):
         suggestion = self._ghost_text
         self.clear_ghost_text()
         self._completer_popup.hide()
+        self._hide_signature_help()
         cursor = self.textCursor()
         cursor.insertText(suggestion)
         self.setTextCursor(cursor)
@@ -1080,6 +1174,7 @@ class EditorWidget(QPlainTextEdit):
 
     def contextMenuEvent(self, event) -> None:
         self._completer_popup.hide()
+        self._hide_signature_help()
         menu = self.createStandardContextMenu(event.pos())
         menu.addSeparator()
         menu.addAction("Find…\tCtrl+F", lambda: self._open_find_bar("find"))
@@ -1170,6 +1265,7 @@ class EditorWidget(QPlainTextEdit):
             self._completer_popup.hide()
             return
 
+        self._hide_signature_help()
         self._completer_popup.set_items(matches)
         crect = self.cursorRect()
         popup_h = self._completer_popup.height()
@@ -1183,6 +1279,7 @@ class EditorWidget(QPlainTextEdit):
         self._completer_popup.show()
 
     def _insert_completion_word(self, word: str) -> None:
+        self._hide_signature_help()
         prefix = self._current_word_prefix()
         cursor = self.textCursor()
         if prefix:
@@ -1198,6 +1295,7 @@ class EditorWidget(QPlainTextEdit):
             if item is not None and item.data(Qt.ItemDataRole.UserRole) == word
             else ""
         )
+        schedule_hints = False
         if (
             kind == "function"
             and get_config().get_bool("editor_auto_close_pairs", True)
@@ -1205,9 +1303,164 @@ class EditorWidget(QPlainTextEdit):
         ):
             cursor.insertText("()")
             cursor.movePosition(QTextCursor.MoveOperation.Left)
+            schedule_hints = True
+        elif kind == "function" and self.document().characterAt(cursor.position()) == "(":
+            schedule_hints = True
         self.setTextCursor(cursor)
         self._completer_popup.hide()
         self.clear_ghost_text()
+        if schedule_hints:
+            self._schedule_signature_help()
+
+    # ── Parameter Hints (Signature Help) ─────────────────────────────────
+    def _supports_signature_help(self) -> bool:
+        suffix = self.file_path.suffix.lower()
+        return not suffix or suffix in _PYTHON_SUFFIXES
+
+    def _signature_html(self, signature: Any, colors: dict[str, str]) -> tuple[str, int, int]:
+        try:
+            full = str(signature.to_string())
+        except Exception:  # noqa: BLE001
+            full = str(getattr(signature, "name", ""))
+        params = list(getattr(signature, "params", ()) or ())
+        try:
+            active_index = int(getattr(signature, "index", 0) or 0)
+        except (TypeError, ValueError):
+            active_index = 0
+        active_span: Optional[tuple[int, int]] = None
+        if params and 0 <= active_index < len(params):
+            search_from = full.find("(") + 1
+            if search_from > 0:
+                for i, param in enumerate(params):
+                    param_text = str(param.to_string())
+                    pos = full.find(param_text, search_from)
+                    if pos < 0:
+                        continue
+                    end = pos + len(param_text)
+                    search_from = end
+                    if i == active_index:
+                        active_span = (pos, end)
+                        break
+        if active_span is not None:
+            start, end = active_span
+            accent = html.escape(colors["accent"], quote=True)
+            rendered = (
+                html.escape(full[:start])
+                + f'<span style="color: {accent}; font-weight: 700;">'
+                + html.escape(full[start:end])
+                + "</span>"
+                + html.escape(full[end:])
+            )
+            return rendered, active_index, len(params)
+        return html.escape(full), active_index, len(params)
+
+    def _jedi_signatures(self) -> list[Any]:
+        """Return Jedi signatures, tolerating an unfinished call at the caret."""
+        if not self._supports_signature_help():
+            return []
+        try:
+            import jedi
+        except Exception:  # noqa: BLE001
+            return []
+        cursor = self.textCursor()
+        line = cursor.blockNumber() + 1
+        col = cursor.columnNumber()
+        text = self.toPlainText()
+        path = str(self.file_path)
+        try:
+            script = jedi.Script(code=text, path=path)
+            signatures = list(script.get_signatures(line, col))
+            if signatures:
+                return signatures
+            pos = cursor.position()
+            if _unclosed_paren_depth(text[:pos]) > 0:
+                # Temporarily balance an unfinished call so Jedi can resolve it.
+                probe = text[:pos] + ")" + text[pos:]
+                script = jedi.Script(code=probe, path=path)
+                return list(script.get_signatures(line, col))
+        except Exception:  # noqa: BLE001
+            return []
+        return []
+
+    def _update_signature_help(self) -> None:
+        cursor = self.textCursor()
+        if (
+            self.isReadOnly()
+            or cursor.hasSelection()
+            or self._cursor_context() != "code"
+        ):
+            self._hide_signature_help()
+            return
+        signatures = self._jedi_signatures()
+        if not signatures:
+            self._hide_signature_help()
+            return
+        colors = active_colors()
+        entries = [self._signature_html(sig, colors) for sig in signatures[:6]]
+        self._signature_overloads = [entry for entry in entries if entry[0]]
+        if not self._signature_overloads:
+            self._hide_signature_help()
+            return
+        self._signature_cycle = 0
+        self._render_signature_popup()
+
+    def _render_signature_popup(self) -> None:
+        if not self._signature_overloads:
+            self._hide_signature_help()
+            return
+        sig_html, active_index, param_count = self._signature_overloads[self._signature_cycle]
+        hints: list[str] = []
+        if param_count > 0:
+            hints.append(f"param {min(active_index + 1, param_count)}/{param_count}")
+        if len(self._signature_overloads) > 1:
+            hints.append(
+                f"overload {self._signature_cycle + 1}/{len(self._signature_overloads)}"
+                " · Ctrl+Shift+Space: next"
+            )
+        hints.append("Esc: hide")
+        self._signature_popup.show_signature(sig_html, " · ".join(hints))
+        self._position_signature_popup()
+
+    def _position_signature_popup(self) -> None:
+        popup = self._signature_popup
+        if popup.isHidden():
+            return
+        viewport = self.viewport().geometry()
+        content_max = max(120, min(640, viewport.width() - 40))
+        popup.signature_lbl.setMaximumWidth(content_max)
+        popup.hint_lbl.setMaximumWidth(content_max)
+        popup_layout = popup.layout()
+        if popup_layout is not None:
+            popup_layout.activate()
+        popup.adjustSize()
+        width = min(popup.width(), viewport.width() - 8)
+        crect = self.cursorRect()
+        x = max(4, min(crect.left(), viewport.width() - width - 6))
+        above_y = crect.top() - popup.height() - 6
+        if above_y >= 4:
+            y = above_y
+        else:
+            y = crect.bottom() + 6
+            if y + popup.height() > viewport.height() - 4:
+                y = max(4, viewport.height() - popup.height() - 4)
+        popup.move(self.viewport().mapToGlobal(QPoint(x, y)))
+
+    def _schedule_signature_help(self, delay: int = 160) -> None:
+        self._signature_timer.start(max(0, delay))
+
+    def _hide_signature_help(self) -> None:
+        self._signature_timer.stop()
+        if self._signature_popup.isVisibleTo(self):
+            self._signature_popup.hide()
+        self._signature_overloads = []
+        self._signature_cycle = 0
+
+    def _cycle_signature_help(self) -> None:
+        if self._signature_popup.isVisibleTo(self) and self._signature_overloads:
+            self._signature_cycle = (self._signature_cycle + 1) % len(self._signature_overloads)
+            self._render_signature_popup()
+            return
+        self._update_signature_help()
 
     # ── Inline Find & Replace ────────────────────────────────────────────
     def _position_find_bar(self) -> None:
@@ -1304,6 +1557,7 @@ class EditorWidget(QPlainTextEdit):
 
     def _open_find_bar(self, mode: str = "find", seed: Optional[str] = None) -> None:
         self._completer_popup.hide()
+        self._hide_signature_help()
         self.clear_ghost_text()
         if seed is None:
             selected = self.textCursor().selectedText().replace("\u2029", "\n")
@@ -1431,6 +1685,7 @@ class EditorWidget(QPlainTextEdit):
                     break
         if not items:
             return False
+        self._hide_signature_help()
         self._completer_popup.set_items(items)
         crect = self.cursorRect()
         above_y = crect.top() - self._completer_popup.height() - 4
@@ -1947,6 +2202,7 @@ class EditorWidget(QPlainTextEdit):
             QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height())
         )
         self._position_find_bar()
+        self._position_signature_popup()
 
     def paint_line_number_area(self, event: QPaintEvent) -> None:
         colors = active_colors()
@@ -2103,6 +2359,8 @@ class EditorWidget(QPlainTextEdit):
         self.clear_ghost_text()
         if self._completer_popup.isVisible() and self._cursor_context() != "code":
             self._completer_popup.hide()
+        if self._signature_popup.isVisibleTo(self):
+            self._signature_timer.start(90)
         self._refresh_extra_selections()
         self._line_number_area.update()
         self._broadcast_presence_cursor()
@@ -2343,6 +2601,16 @@ class EditorWidget(QPlainTextEdit):
                 self.next_bookmark()
             return
 
+        # Parameter hints (Ctrl+Shift+Space cycles overloads / shows hints)
+        if (
+            key == Qt.Key.Key_Space
+            and (mods & Qt.KeyboardModifier.ControlModifier)
+            and (mods & Qt.KeyboardModifier.ShiftModifier)
+        ):
+            self._completer_popup.hide()
+            self._cycle_signature_help()
+            return
+
         # Manual IntelliSense trigger (Ctrl+Space)
         if key == Qt.Key.Key_Space and (mods & Qt.KeyboardModifier.ControlModifier):
             self._trigger_word_completion(force=True)
@@ -2362,10 +2630,12 @@ class EditorWidget(QPlainTextEdit):
         # Line editing shortcuts (VS Code / Sublime style)
         if key == Qt.Key.Key_Slash and (mods & Qt.KeyboardModifier.ControlModifier):
             self._completer_popup.hide()
+            self._hide_signature_help()
             self.toggle_comment()
             return
         if key == Qt.Key.Key_D and (mods & Qt.KeyboardModifier.ControlModifier):
             self._completer_popup.hide()
+            self._hide_signature_help()
             self.duplicate_lines()
             return
         if (
@@ -2374,6 +2644,7 @@ class EditorWidget(QPlainTextEdit):
             and (mods & Qt.KeyboardModifier.ShiftModifier)
         ):
             self._completer_popup.hide()
+            self._hide_signature_help()
             self.delete_lines()
             return
         if (
@@ -2382,6 +2653,7 @@ class EditorWidget(QPlainTextEdit):
             and not (mods & Qt.KeyboardModifier.ControlModifier)
         ):
             self._completer_popup.hide()
+            self._hide_signature_help()
             self.move_lines(-1 if key == Qt.Key.Key_Up else 1)
             return
 
@@ -2422,6 +2694,11 @@ class EditorWidget(QPlainTextEdit):
             self._close_find_bar()
             return
 
+        # Esc hides parameter hints
+        if key == Qt.Key.Key_Escape and self._signature_popup.isVisibleTo(self):
+            self._hide_signature_help()
+            return
+
         # Smart Home toggles to first non-whitespace / column 0
         if key == Qt.Key.Key_Home and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
             self._completer_popup.hide()
@@ -2449,6 +2726,7 @@ class EditorWidget(QPlainTextEdit):
 
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not mods:
             self._completer_popup.hide()
+            self._hide_signature_help()
             self.clear_ghost_text()
             if not get_config().get_bool("editor_auto_indent", True):
                 super().keyPressEvent(event)
@@ -2494,6 +2772,7 @@ class EditorWidget(QPlainTextEdit):
             and self._skip_closing_char(closing_keys[Qt.Key(key)])
         ):
             self._completer_popup.hide()
+            self._hide_signature_help()
             return
 
         pairs = {
@@ -2518,6 +2797,8 @@ class EditorWidget(QPlainTextEdit):
                 cursor.insertText(open_ch + close_ch)
                 cursor.movePosition(QTextCursor.MoveOperation.Left)
                 self.setTextCursor(cursor)
+                if open_ch == "(":
+                    self._schedule_signature_help()
             return
 
         if key == Qt.Key.Key_Tab and mods == Qt.KeyboardModifier.ShiftModifier:
@@ -2535,6 +2816,10 @@ class EditorWidget(QPlainTextEdit):
         super().keyPressEvent(event)
 
         txt = event.text()
+        if txt in ("(", ",") and self._cursor_context() == "code":
+            self._schedule_signature_help()
+        elif self._signature_popup.isVisibleTo(self):
+            self._schedule_signature_help()
         if txt and (txt.isalnum() or txt in ("_", ".")) and self._cursor_context() == "code":
             self._complete_timer.start()
         elif key == Qt.Key.Key_Backspace and self._cursor_context() == "code":
@@ -2548,6 +2833,7 @@ class EditorWidget(QPlainTextEdit):
 
     def focusOutEvent(self, event) -> None:
         self._completer_popup.hide()
+        self._hide_signature_help()
         self._touch_press_active = False
         self._touch_dragging = False
         self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
