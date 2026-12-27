@@ -95,6 +95,10 @@ def test_summary_counts_only_usable_gpus(monkeypatch):
     from ai.optimizer import LlamaParams, summarize_auto_tune
 
     monkeypatch.setattr(hardware, "_any_backend_installed", lambda: True)
+    # A discrete NVIDIA card needs a CUDA or Vulkan server binary to be usable.
+    # Stub the binary lookup so the test does not depend on whether the
+    # downloaded runtimes happen to exist in the checkout (e.g. on CI).
+    monkeypatch.setattr(hardware, "_backend_binary_exists", lambda b: b.value == "vulkan")
     hw = _profile(
         GPUInfo("Intel(R) UHD Graphics", "intel", 1.85),
         GPUInfo("NVIDIA GeForce RTX 4060", "nvidia", 8.0, free_vram_gb=7.0),
