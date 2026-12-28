@@ -6,11 +6,89 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Generator, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def normalize_server_url(url: str) -> str:
+    """Return a clean base URL for an OpenAI-compatible server.
+
+    Empty stays empty.  A missing scheme defaults to ``http://`` and trailing
+    slashes are removed.  A path prefix (``/v1``, ``/api/v1`` or an existing
+    ``/chat/completions``) is preserved; :func:`chat_completions_url` resolves
+    the final endpoint without duplicating ``/v1``.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if not _SCHEME_RE.match(raw):
+        raw = "http://" + raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw.rstrip("/")
+    if not parts.netloc:
+        return raw.rstrip("/")
+    path = parts.path.rstrip("/")
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment)).rstrip("/")
+
+
+def chat_completions_url(url: str) -> str:
+    """Normalize *url* to the server's ``/v1/chat/completions`` endpoint."""
+    base = normalize_server_url(url)
+    if not base:
+        return ""
+    try:
+        path = urlsplit(base).path.rstrip("/").lower()
+    except ValueError:
+        path = ""
+    if path.endswith("/chat/completions"):
+        return base
+    # A path that already carries an API version (…/v1, …/api/v1,
+    # …/v1beta/openai) only needs the final /chat/completions segment.
+    if any(part == "v1" or part.startswith("v1beta") for part in path.split("/") if part):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
+
+
+def api_root_url(url: str) -> str:
+    """Return the API root (e.g. ``.../v1``) for models/props requests."""
+    chat = chat_completions_url(url)
+    if chat.endswith("/chat/completions"):
+        return chat[: -len("/chat/completions")]
+    return chat.rstrip("/")
+
+
+def model_server_label(url: str) -> str:
+    """Short display label for an external server URL (host:port)."""
+    base = normalize_server_url(url)
+    if not base:
+        return ""
+    try:
+        parts = urlsplit(base)
+        return parts.netloc or base
+    except ValueError:
+        return base
+
+
+def external_server_settings(config) -> tuple[str, str]:
+    """Return ``(normalized_url, api_key)`` from config; URL empty = local."""
+    try:
+        url = normalize_server_url(config.get("model_server_url", "") or "")
+    except Exception:  # noqa: BLE001
+        url = ""
+    try:
+        api_key = str(config.get("model_server_api_key", "") or "").strip()
+    except Exception:  # noqa: BLE001
+        api_key = ""
+    return url, api_key
 
 
 class AIClientError(RuntimeError):
@@ -106,12 +184,32 @@ class LlamaClient:
     def __init__(self, base_url: str, api_key: str = "") -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = str(api_key or "")
+        # Accept bare hosts, /v1 and full /v1/chat/completions URLs alike.
+        self.chat_url = chat_completions_url(self.base_url)
+        self.api_root = api_root_url(self.base_url)
         self._context_size_cache = 0
 
     def _auth_headers(self) -> dict[str, str]:
         if self.api_key:
             return {"Authorization": f"Bearer {self.api_key}"}
         return {}
+
+    def test_connection(self, timeout: float = 15.0) -> tuple[bool, str]:
+        """Send a minimal chat request and report the result."""
+        if not self.chat_url:
+            return False, "No server URL is configured."
+        try:
+            data = self.chat(
+                [{"role": "user", "content": "ping"}],
+                temperature=0.0,
+                max_tokens=8,
+                timeout=timeout,
+            )
+        except AIClientError as exc:
+            return False, f"Connection failed: {exc}"
+        model = str(data.get("model") or "").strip() if isinstance(data, dict) else ""
+        suffix = f" — model: {model}" if model else ""
+        return True, f"Connected to {self.chat_url}{suffix}"
 
     # ── server properties ───────────────────────────────────────────────
     def invalidate_context_size(self) -> None:
@@ -167,7 +265,7 @@ class LlamaClient:
     def list_models(self) -> list[dict]:
         try:
             r = requests.get(
-                f"{self.base_url}/v1/models", headers=self._auth_headers(), timeout=5
+                f"{self.api_root}/models", headers=self._auth_headers(), timeout=5
             )
             r.raise_for_status()
             return r.json().get("data", [])
@@ -204,7 +302,7 @@ class LlamaClient:
         try:
             with slot_ctx:
                 r = requests.post(
-                    f"{self.base_url}/v1/chat/completions",
+                    self.chat_url or f"{self.base_url}/v1/chat/completions",
                     json=payload,
                     headers=self._auth_headers(),
                     timeout=timeout,
@@ -245,7 +343,7 @@ class LlamaClient:
         try:
             with slot_ctx:
                 with requests.post(
-                    f"{self.base_url}/v1/chat/completions",
+                    self.chat_url or f"{self.base_url}/v1/chat/completions",
                     json=payload,
                     headers=self._auth_headers(),
                     stream=True,
@@ -272,3 +370,11 @@ class LlamaClient:
                                 continue
         except requests.RequestException as exc:
             raise AIClientError(f"Streaming failed: {exc}") from exc
+
+
+def test_server_connection(url: str, api_key: str = "", *, timeout: float = 15.0) -> tuple[bool, str]:
+    """Test an external OpenAI-compatible server without touching local config."""
+    base = normalize_server_url(url)
+    if not base:
+        return False, "Enter a server URL first."
+    return LlamaClient(base, api_key=api_key).test_connection(timeout=timeout)

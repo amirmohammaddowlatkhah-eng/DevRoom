@@ -248,6 +248,8 @@ class MainWindow(QMainWindow):
         self._session_share = get_session_share_service()
         self._local_ai_available = False
         self._local_ai_model = ""
+        self._external_ai_active = False
+        self._external_ai_url = ""
         self._remote_ai_client: Optional[LlamaClient] = None
 
         self._ai_client: Optional[LlamaClient] = None
@@ -296,6 +298,9 @@ class MainWindow(QMainWindow):
         register_refresher(self, lambda win: win._apply_touch_ui())
         register_refresher(self, lambda win: win._refresh_editor_tab_icons())
         self._apply_touch_ui()
+        # Connect to an external OpenAI-compatible server when configured;
+        # otherwise keep the existing local-only startup behavior.
+        self._apply_ai_backend_config()
 
     def _apply_icon(self) -> None:
         if APP_ICON_ICO.exists():
@@ -1312,6 +1317,80 @@ class MainWindow(QMainWindow):
         for assist in self._inline_assists.values():
             assist.set_client(client)
 
+    def _apply_ai_backend_config(self) -> None:
+        """Apply the configured model server (external URL or local model)."""
+        try:
+            from ai.client import (
+                external_server_settings,
+                model_server_label,
+            )
+            from ai.server_manager import get_server
+
+            url, api_key = external_server_settings(self._config)
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not read model server settings")
+            return
+
+        if url:
+            # External OpenAI-compatible server: never start the local
+            # llama-server; point every AI client at the configured URL.
+            try:
+                srv = get_server()
+                if srv.is_running:
+                    srv.stop()
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not stop local server for external mode", exc_info=True)
+            self._external_ai_active = True
+            self._external_ai_url = url
+            self._local_ai_available = False
+            self._local_ai_model = ""
+            self._ai_client = LlamaClient(url, api_key=api_key)
+            label = model_server_label(url)
+            self.status_model.setText(f"Model: External — {label}")
+            self.status_model.setToolTip(f"{url} (external OpenAI-compatible server)")
+            self._set_ai_client_everywhere(self._ai_client)
+            self.ai_panel.set_model_source_text(
+                f"External — {label}", active=True, using_host=False
+            )
+            self._refresh_ai_share_ui()
+            return
+
+        if not self._external_ai_active:
+            return
+        # External URL was cleared: fall back to the local bundled model.
+        self._external_ai_active = False
+        self._external_ai_url = ""
+        local_client = None
+        try:
+            srv = get_server()
+            port = srv.port if srv.is_running else 0
+            if port:
+                params = getattr(srv, "_params", None)
+                local_client = LlamaClient(
+                    f"http://127.0.0.1:{port}",
+                    api_key=str(getattr(params, "api_key", "") or ""),
+                )
+                self._local_ai_model = (
+                    Path(str(srv.model_path)).stem if getattr(srv, "model_path", None) else "Local model"
+                )
+                self._local_ai_available = True
+        except Exception:  # noqa: BLE001
+            local_client = None
+        self._ai_client = local_client
+        if local_client is not None:
+            self.status_model.setText(f"Model: {self._local_ai_model}")
+            self.status_model.setToolTip("")
+            self._set_ai_client_everywhere(local_client)
+            self.ai_panel.set_model_active(True, self._local_ai_model)
+        else:
+            self._local_ai_available = False
+            self._local_ai_model = ""
+            self.status_model.setText("Model: not loaded")
+            self.status_model.setToolTip("")
+            self.ai_panel.set_model_active(False, "")
+            self._set_ai_client_everywhere(None)
+        self._refresh_ai_share_ui()
+
     def _poll_model_load_progress(self) -> None:
         """Mirror the live model-load size/offload state into the main window."""
         try:
@@ -1350,6 +1429,14 @@ class MainWindow(QMainWindow):
                 self.status_model.setText("Model: not loaded")
 
     def _on_model_loaded(self, event) -> None:
+        try:
+            from ai.client import external_server_settings
+
+            if self._external_ai_active or external_server_settings(self._config)[0]:
+                self._apply_ai_backend_config()
+                return
+        except Exception:  # noqa: BLE001
+            pass
         name = event.payload.get("model_name", "unknown")
         self._local_ai_model = Path(name).stem
         self._local_ai_available = True
@@ -1396,6 +1483,9 @@ class MainWindow(QMainWindow):
             logger.debug("Could not refresh AI sharing state", exc_info=True)
 
     def _on_model_unloaded(self, event) -> None:
+        if self._external_ai_active:
+            self._refresh_ai_share_ui()
+            return
         self._ai_client = None
         self._local_ai_available = False
         self._local_ai_model = ""
@@ -1466,7 +1556,9 @@ class MainWindow(QMainWindow):
                 )
             else:
                 self._remote_ai_client = None
-                if self._local_ai_available and self._ai_client is not None:
+                if self._external_ai_active:
+                    self._apply_ai_backend_config()
+                elif self._local_ai_available and self._ai_client is not None:
                     self.status_model.setText(f"Model: {self._local_ai_model}")
                     self.ai_panel.set_model_active(True, self._local_ai_model)
                     self._set_ai_client_everywhere(self._ai_client)
@@ -2321,6 +2413,17 @@ class MainWindow(QMainWindow):
         self._palette_apply_theme(THEME_ORDER[(index + 1) % len(THEME_ORDER)])
 
     def _palette_load_model(self, rec, already_active: bool = False) -> None:
+        try:
+            from ai.client import external_server_settings
+
+            if external_server_settings(self._config)[0]:
+                self.statusBar().showMessage(
+                    "External model server is configured — local model loading is disabled.",
+                    5000,
+                )
+                return
+        except Exception:  # noqa: BLE001
+            pass
         if already_active or self._same_file_path(self._config.get("active_model"), rec.path):
             self.statusBar().showMessage(
                 f"{Path(rec.name).stem} is already loaded.", 3500
@@ -3126,6 +3229,12 @@ class MainWindow(QMainWindow):
                 assist.apply_settings()
             except Exception:  # noqa: BLE001
                 logger.exception("Could not apply inline assistant settings")
+        # Settings → Models may have switched between bundled local and
+        # external OpenAI-compatible server.
+        try:
+            self._apply_ai_backend_config()
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not apply model server settings")
 
     # ── about ────────────────────────────────────────────────────────────
     def _on_about(self) -> None:

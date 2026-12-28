@@ -301,6 +301,23 @@ class LlamaServer:
         params_override: Optional[LlamaParams] = None,
         allow_fallback: bool = True,
     ) -> None:
+        cfg = get_config()
+        # External server configured: never start the bundled llama-server.
+        try:
+            from ai.client import normalize_server_url
+
+            external_url = normalize_server_url(cfg.get("model_server_url", "") or "")
+        except Exception:  # noqa: BLE001
+            external_url = ""
+        if external_url:
+            if self.is_running:
+                self.stop()
+            raise ServerError(
+                f"An external model server is configured ({external_url}); "
+                "the local llama-server is not started. Clear Model server URL "
+                "in Settings → Models to use the bundled local model."
+            )
+
         if self.is_running:
             logger.info("Server already running; stopping before restart.")
             self.stop()
@@ -309,7 +326,6 @@ class LlamaServer:
         if not model.exists():
             raise ServerError(f"Model file not found: {model}")
 
-        cfg = get_config()
         try:
             from ai.hardware import refresh_hardware_memory
 

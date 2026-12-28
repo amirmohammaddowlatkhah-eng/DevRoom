@@ -249,6 +249,10 @@ DEFAULTS: dict[str, Any] = {
     "log_prefix": True,
     "log_timestamps": True,
     "offline": False,
+    # External OpenAI-compatible model server. Empty URL = bundled local
+    # llama-server (existing behavior). API key is optional.
+    "model_server_url": "",
+    "model_server_api_key": "",
     # ── Model loading: sampling defaults ─────────────────────────────────
     "seed": -1,
     "temperature": -1.0,

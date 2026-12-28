@@ -2234,6 +2234,7 @@ class SettingsDialog(QDialog):
             load_settings = self.models_panel.load_settings
             load_settings.load_from_config(values)
             load_settings._config = self._config
+            self.models_panel.load_server_settings_from_config(values)
         except Exception:  # noqa: BLE001
             logger.exception("Could not reset model load settings")
         self._refresh_backup_usage()

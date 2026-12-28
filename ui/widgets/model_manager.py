@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
     QFileDialog,
+    QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -39,6 +40,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ai.client import (
+    chat_completions_url,
+    model_server_label,
+    normalize_server_url,
+    test_server_connection,
+)
 from ai.hardware import HardwareProfile, detect_hardware
 from ai.load_progress import get_load_tracker, snapshot_lines
 from ai.model_library import (
@@ -153,6 +160,58 @@ class ModelManagerPanel(QWidget):
             "border-radius: 6px; padding: 8px; color: #cdd6f4;"
         )
         root.addWidget(hw_label)
+
+        # ── AI server backend: local bundled vs external OpenAI-compatible ──
+        server_box = QGroupBox("AI server backend")
+        server_layout = QVBoxLayout(server_box)
+        server_layout.setSpacing(6)
+        self.server_status_label = QLabel("")
+        self.server_status_label.setWordWrap(True)
+        self.server_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        server_layout.addWidget(self.server_status_label)
+
+        server_form = QFormLayout()
+        server_form.setContentsMargins(0, 0, 0, 0)
+        self.server_url_edit = QLineEdit()
+        self.server_url_edit.setPlaceholderText(
+            "Empty = bundled local llama-server. Example: http://127.0.0.1:1234 or https://api.openai.com/v1"
+        )
+        self.server_url_edit.setToolTip(
+            "URL of an external OpenAI-compatible server. Leave empty to use DevRoom's "
+            "bundled local llama-server and Model Manager load settings.\n"
+            "When set, DevRoom does not start llama-server and sends all AI requests to "
+            "this URL (the /v1/chat/completions path is added automatically)."
+        )
+        server_form.addRow("Model server URL:", self.server_url_edit)
+        self.server_api_key_edit = QLineEdit()
+        self.server_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.server_api_key_edit.setPlaceholderText("Optional API key (sent as Authorization: Bearer …)")
+        self.server_api_key_edit.setToolTip(
+            "Optional bearer token for the external server. Leave empty when no key is required."
+        )
+        server_form.addRow("API key:", self.server_api_key_edit)
+        server_layout.addLayout(server_form)
+
+        test_row = QHBoxLayout()
+        test_row.setSpacing(6)
+        self.test_server_btn = QPushButton("Test Connection")
+        set_icon(self.test_server_btn, "wifi", "accent", 14)
+        self.test_server_btn.setToolTip(
+            "Send a simple test request to the URL above and show whether it works."
+        )
+        self.test_server_btn.clicked.connect(self._on_test_connection)
+        test_row.addWidget(self.test_server_btn)
+        test_row.addStretch(1)
+        server_layout.addLayout(test_row)
+
+        self.server_test_label = QLabel("")
+        self.server_test_label.setWordWrap(True)
+        self.server_test_label.setTextFormat(Qt.TextFormat.PlainText)
+        server_layout.addWidget(self.server_test_label)
+        root.addWidget(server_box)
+
+        self.server_url_edit.textChanged.connect(self._refresh_server_status)
+        self.load_server_settings_from_config()
 
         # ── Library folder box ──────────────────────────────────────────
         lib_box = QGroupBox("Model library folder (all your models in one place)")
@@ -340,6 +399,80 @@ class ModelManagerPanel(QWidget):
         btn_row.addStretch(1)
         layout.addLayout(btn_row)
         return page
+
+    # ── server backend (local vs external) ───────────────────────────────
+    def load_server_settings_from_config(self, cfg=None) -> None:
+        """Populate the URL / API key fields from config (or a values object)."""
+        source = cfg if cfg is not None else self._config
+        try:
+            url = str(source.get("model_server_url", "") or "")
+        except Exception:  # noqa: BLE001
+            url = ""
+        try:
+            key = str(source.get("model_server_api_key", "") or "")
+        except Exception:  # noqa: BLE001
+            key = ""
+        self.server_url_edit.blockSignals(True)
+        self.server_url_edit.setText(url)
+        self.server_url_edit.blockSignals(False)
+        self.server_api_key_edit.setText(key)
+        self.server_test_label.setText("")
+        self._refresh_server_status()
+
+    def _current_external_url(self) -> str:
+        return normalize_server_url(self.server_url_edit.text())
+
+    def _refresh_server_status(self, *_args) -> None:
+        url = self._current_external_url()
+        if getattr(self, "server_status_label", None) is None:
+            return
+        if url:
+            label = model_server_label(url)
+            self.server_status_label.setText(
+                f"● AI backend: External server — {url}\n"
+                f"Requests go to {chat_completions_url(url)}; the bundled local "
+                "llama-server is not started."
+            )
+            self.server_status_label.setStyleSheet(
+                "background-color: #1e1e2e; border: 1px solid #89b4fa; border-radius: 6px; "
+                "padding: 8px; color: #cdd6f4; font-size: 12px;"
+            )
+            self.server_status_label.setToolTip(f"External server: {label}")
+        else:
+            self.server_status_label.setText(
+                "● AI backend: Local (bundled llama-server)\n"
+                "Select a model below and click Load Selected Model; requests stay on this PC."
+            )
+            self.server_status_label.setStyleSheet(
+                "background-color: #1e1e2e; border: 1px solid #a6da95; border-radius: 6px; "
+                "padding: 8px; color: #cdd6f4; font-size: 12px;"
+            )
+            self.server_status_label.setToolTip("Using the bundled local llama-server.")
+        if hasattr(self, "load_btn"):
+            self._update_buttons()
+
+    def _on_test_connection(self) -> None:
+        url = self._current_external_url()
+        if not url:
+            self.server_test_label.setText(
+                "Enter a server URL first (leave empty to use the bundled local llama-server)."
+            )
+            self.server_test_label.setStyleSheet("color: #f9e2af; font-size: 11px;")
+            return
+        api_key = self.server_api_key_edit.text().strip()
+        self.server_test_label.setText(f"Testing {chat_completions_url(url)} …")
+        self.server_test_label.setStyleSheet("color: #a6adc8; font-size: 11px;")
+        self.test_server_btn.setEnabled(False)
+        try:
+            ok, message = test_server_connection(url, api_key=api_key, timeout=15.0)
+        except Exception as exc:  # noqa: BLE001
+            ok, message = False, f"Connection failed: {exc}"
+        finally:
+            self.test_server_btn.setEnabled(True)
+        self.server_test_label.setText(("✓ " if ok else "✗ ") + message)
+        self.server_test_label.setStyleSheet(
+            f"color: {'#a6da95' if ok else '#ed8796'}; font-size: 11px;"
+        )
 
     # ── helpers ──────────────────────────────────────────────────────────
     def current_dir(self) -> Path:
@@ -568,8 +701,9 @@ class ModelManagerPanel(QWidget):
         if rec is not None:
             feasible, _ = is_model_feasible(rec.path, self._hw)
         busy = self._busy
-        self.load_btn.setEnabled(bool(feasible) and not busy)
-        self.unload_btn.setEnabled(not busy)
+        external = bool(self._current_external_url())
+        self.load_btn.setEnabled(bool(feasible) and not busy and not external)
+        self.unload_btn.setEnabled(not busy and not external)
         self.remove_link_btn.setEnabled(bool(rec and rec.is_link) and not busy)
         self.open_containing_btn.setEnabled(rec is not None)
         self.add_model_btn.setEnabled(not busy)
@@ -773,6 +907,18 @@ class ModelManagerPanel(QWidget):
         rec = self.selected_record()
         if rec is None or self._busy:
             return
+        external_url = self._current_external_url()
+        if external_url:
+            # External OpenAI-compatible server: never start the local
+            # llama-server process for this panel.
+            self.load_status_label.setText(
+                f"External model server is configured ({external_url}). "
+                "The local llama-server is not started; click Test Connection "
+                "above to verify the server, or clear the URL to use local models."
+            )
+            self.load_status_label.setVisible(True)
+            self.load_progress.setVisible(False)
+            return
         ok, reason = is_model_feasible(rec.path, self._hw)
         if not ok:
             QMessageBox.warning(self, "Model too large", reason)
@@ -949,9 +1095,12 @@ class ModelManagerPanel(QWidget):
         self.model_unloaded.emit()
 
     def apply_settings_to_config(self) -> None:
-        """Persist all load-setting widgets into config.json."""
+        """Persist all load-setting widgets and server backend into config.json."""
         try:
-            self._config.update(self.load_settings.to_config_dict())
+            values = dict(self.load_settings.to_config_dict())
+            values["model_server_url"] = self._current_external_url()
+            values["model_server_api_key"] = self.server_api_key_edit.text().strip()
+            self._config.update(values)
         except Exception:  # noqa: BLE001
             logger.exception("Could not persist load settings")
 
