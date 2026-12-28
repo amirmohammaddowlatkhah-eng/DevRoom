@@ -66,7 +66,7 @@ def test_version_key_keeps_prerelease_identity():
     assert versioning.version_key("v1.2.3-beta") == "1.2.3-beta"
     assert versioning.version_key("0.0.1") == "0.0.1"
     assert versioning.version_key("junk") == ""
-    assert versioning.version_key("0.0.7-beta") != versioning.version_key("0.0.7")
+    assert versioning.version_key("0.0.8-beta") != versioning.version_key("0.0.8")
 
 
 def test_prerelease_skip_and_snooze_do_not_defer_stable(monkeypatch, tmp_path):
@@ -75,32 +75,32 @@ def test_prerelease_skip_and_snooze_do_not_defer_stable(monkeypatch, tmp_path):
     cfg = config_mod.Config(tmp_path / "config.json")
     monkeypatch.setattr(config_mod, "get_config", lambda: cfg)
 
-    cfg.set("skipped_update_version", "0.0.7-beta", save=False)
-    assert controller.update_deferred_reason("0.0.7-beta") == "skipped"
-    assert controller.update_deferred_reason("v0.0.7-beta") == "skipped"
-    assert controller.update_deferred_reason("0.0.7") == ""
+    cfg.set("skipped_update_version", "0.0.8-beta", save=False)
+    assert controller.update_deferred_reason("0.0.8-beta") == "skipped"
+    assert controller.update_deferred_reason("v0.0.8-beta") == "skipped"
+    assert controller.update_deferred_reason("0.0.8") == ""
 
     cfg.set("skipped_update_version", "", save=False)
-    cfg.set("update_snooze_version", "0.0.7-rc1", save=False)
+    cfg.set("update_snooze_version", "0.0.8-rc1", save=False)
     cfg.set("update_snooze_until", time.time() + 3600, save=False)
-    assert controller.update_deferred_reason("0.0.7-rc1") == "snoozed"
-    assert controller.update_deferred_reason("0.0.7") == ""
-    assert controller.update_deferred_reason("0.0.7-rc2") == ""
+    assert controller.update_deferred_reason("0.0.8-rc1") == "snoozed"
+    assert controller.update_deferred_reason("0.0.8") == ""
+    assert controller.update_deferred_reason("0.0.8-rc2") == ""
 
     # Stable skip configs written by older versions still defer stable releases.
     cfg.set("update_snooze_until", 0.0, save=False)
-    cfg.set("skipped_update_version", "0.0.7", save=False)
-    assert controller.update_deferred_reason("0.0.7") == "skipped"
-    assert controller.update_deferred_reason("0.0.7-beta") == ""
+    cfg.set("skipped_update_version", "0.0.8", save=False)
+    assert controller.update_deferred_reason("0.0.8") == "skipped"
+    assert controller.update_deferred_reason("0.0.8-beta") == ""
 
 
 def test_check_now_preserves_update_staged_during_fetch(monkeypatch, tmp_path):
     monkeypatch.setattr(state_mod, "STATE_FILE", tmp_path / "updater_state.json")
     pending = {
-        "version": "0.0.7",
+        "version": "0.0.8",
         "notes": "notes",
-        "installer": str(tmp_path / "DevRoom-Setup-0.0.7.exe"),
-        "installer_name": "DevRoom-Setup-0.0.7.exe",
+        "installer": str(tmp_path / "DevRoom-Setup-0.0.8.exe"),
+        "installer_name": "DevRoom-Setup-0.0.8.exe",
         "sha256": "a" * 64,
     }
 

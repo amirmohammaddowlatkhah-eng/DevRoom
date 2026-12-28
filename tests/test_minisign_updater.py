@@ -61,7 +61,7 @@ def test_hardcoded_release_public_key_is_a_valid_minisign_key():
 
 @pytest.mark.parametrize("prehashed", [True, False])
 def test_verify_minisign_valid_and_tamper_cases(prehashed):
-    data = b"abc  DevRoom-Setup-0.0.7.exe\n"
+    data = b"abc  DevRoom-Setup-0.0.8.exe\n"
     sig = minisign.sign_minisign_data(
         data,
         seed=TEST_SEED,
@@ -164,7 +164,7 @@ def test_fetch_signed_checksums_verifies_signature_before_parsing(
 ):
     payload = b"installer payload"
     digest = hashlib.sha256(payload).hexdigest()
-    text = f"{digest}  DevRoom-Setup-0.0.7.exe\n"
+    text = f"{digest}  DevRoom-Setup-0.0.8.exe\n"
     signed_server.routes["/checksums.txt"] = text.encode()
     signed_server.routes["/checksums.txt.minisig"] = sign_checksums(text).encode()
 
@@ -188,7 +188,7 @@ def test_fetch_signed_checksums_verifies_signature_before_parsing(
         signed_server.base + "/checksums.txt.minisig",
         public_key_text=TEST_PUBLIC_KEY,
     )
-    assert result == {"DevRoom-Setup-0.0.7.exe": digest}
+    assert result == {"DevRoom-Setup-0.0.8.exe": digest}
     assert order == ["verify", "parse"]
 
     # If checksums.txt is tampered, parse_checksums is never reached.
@@ -212,9 +212,9 @@ def test_fetch_signed_checksums_verifies_signature_before_parsing(
 # ── controller integration (signature first, then installer SHA-256) ─────
 def _release(base: str, *, signature: bool = True) -> checker.ReleaseInfo:
     return checker.ReleaseInfo(
-        version="0.0.7",
-        tag="v0.0.7",
-        installer_name="DevRoom-Setup-0.0.7.exe",
+        version="0.0.8",
+        tag="v0.0.8",
+        installer_name="DevRoom-Setup-0.0.8.exe",
         installer_url=base + "/installer.exe",
         checksums_url=base + "/checksums.txt",
         signature_url=base + "/checksums.txt.minisig" if signature else None,
@@ -229,7 +229,7 @@ def test_stage_rejects_missing_signature_before_downloading_installer(
     events: list[tuple[str, dict]] = []
     monkeypatch.setattr(controller, "_record_update_event", lambda kind, **kw: events.append((kind, kw)))
 
-    signed_server.routes["/checksums.txt"] = b"0" * 64 + b"  DevRoom-Setup-0.0.7.exe\n"
+    signed_server.routes["/checksums.txt"] = b"0" * 64 + b"  DevRoom-Setup-0.0.8.exe\n"
     signed_server.routes["/installer.exe"] = b"installer"
 
     release = _release(signed_server.base, signature=False)
@@ -249,8 +249,8 @@ def test_stage_rejects_tampered_checksums_and_never_downloads_installer(
     monkeypatch.setattr(controller, "_record_update_event", lambda kind, **kw: events.append((kind, kw)))
 
     payload = b"real installer"
-    good = f"{hashlib.sha256(payload).hexdigest()}  DevRoom-Setup-0.0.7.exe\n"
-    tampered = f"{'f' * 64}  DevRoom-Setup-0.0.7.exe\n"
+    good = f"{hashlib.sha256(payload).hexdigest()}  DevRoom-Setup-0.0.8.exe\n"
+    tampered = f"{'f' * 64}  DevRoom-Setup-0.0.8.exe\n"
     signed_server.routes["/checksums.txt.minisig"] = sign_checksums(good).encode()
     signed_server.routes["/checksums.txt"] = tampered.encode()
     signed_server.routes["/installer.exe"] = payload
@@ -274,7 +274,7 @@ def test_stage_rejects_signature_from_wrong_key(
     monkeypatch.setattr(controller, "updates_dir", lambda: tmp_path / "updates")
     monkeypatch.setattr(controller, "_record_update_event", lambda *a, **k: None)
     payload = b"installer"
-    text = f"{hashlib.sha256(payload).hexdigest()}  DevRoom-Setup-0.0.7.exe\n"
+    text = f"{hashlib.sha256(payload).hexdigest()}  DevRoom-Setup-0.0.8.exe\n"
     signed_server.routes["/checksums.txt"] = text.encode()
     signed_server.routes["/checksums.txt.minisig"] = sign_checksums(text).encode()
     signed_server.routes["/installer.exe"] = payload
@@ -295,7 +295,7 @@ def test_stage_verifies_signature_then_installer_sha256(
     monkeypatch.setattr(controller, "_record_update_event", lambda *a, **k: None)
     payload = b"genuine installer payload"
     digest = hashlib.sha256(payload).hexdigest()
-    text = f"{digest}  DevRoom-Setup-0.0.7.exe\n"
+    text = f"{digest}  DevRoom-Setup-0.0.8.exe\n"
     signed_server.routes["/checksums.txt"] = text.encode()
     signed_server.routes["/checksums.txt.minisig"] = sign_checksums(text).encode()
 
@@ -305,7 +305,7 @@ def test_stage_verifies_signature_then_installer_sha256(
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         controller.download_and_stage(_release(signed_server.base))
     assert state_mod.load_state().get("pending") is None
-    assert not (tmp_path / "updates" / "DevRoom-Setup-0.0.7.exe").exists()
+    assert not (tmp_path / "updates" / "DevRoom-Setup-0.0.8.exe").exists()
 
     # With the genuine installer both checks pass.
     signed_server.routes["/installer.exe"] = payload

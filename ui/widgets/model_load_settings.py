@@ -100,6 +100,9 @@ class ModelLoadSettingsWidget(QWidget):
         self._pinned: set[str] = set()
         self._suppress_override_write: bool = False
         self._suppress_preset_toggle: bool = False
+        # True after the user edited the context while auto-optimize was off, so
+        # turning auto-optimize back on can pin that manual value before tuning.
+        self._manual_context_pending: bool = False
         self._last_auto_details = None
         self._build_ui()
         self.load_from_config(config)
@@ -471,7 +474,9 @@ class ModelLoadSettingsWidget(QWidget):
         form = self._form(box)
         self.n_ctx = self._spin(
             0, 131072, special="From model", step=512,
-            tip="Prompt context length (-c). 0 = take from model metadata.",
+            tip="Prompt context length (-c). 0 = take from model metadata. "
+                "Editing this field automatically locks your value so auto-optimize "
+                "keeps it for this model.",
         )
         form.addRow("Context size (-c):", self._lockable(self.n_ctx, "n_ctx"))
         self.ctx_extrap_label = QLabel("")
@@ -2028,6 +2033,7 @@ class ModelLoadSettingsWidget(QWidget):
 
     def load_from_config(self, cfg) -> None:
         self._config = cfg
+        self._manual_context_pending = False
         defaults = getattr(LlamaParams, "__dataclass_fields__", {})
         prev = self._suppress_override_write
         self._suppress_override_write = True
@@ -2277,9 +2283,49 @@ class ModelLoadSettingsWidget(QWidget):
         if self.auto_opt_chk.isChecked() and self._model_path is not None:
             self.apply_auto_for_model(self._model_path, refresh_memory=False)
 
+    def _pin_field(self, name: str, value: Any) -> None:
+        """Lock *name* at *value* without triggering another auto-tune pass."""
+        if not hasattr(self, name):
+            return
+        self._pinned.add(name)
+        btn = self._lock_buttons.get(name)
+        if btn is not None:
+            prev = self._suppress_override_write
+            self._suppress_override_write = True
+            try:
+                btn.setChecked(True)
+            finally:
+                self._suppress_override_write = prev
+            set_icon(btn, "lock", "warn", 14)
+        if self._model_path is not None:
+            try:
+                tune_cache.set_model_override(self._model_path, name, value)
+            except Exception:  # noqa: BLE001
+                pass
+        elif self._config is not None:
+            try:
+                self._config.set("auto_pinned_fields", sorted(self._pinned), save=False)
+                self._config.set(name, value, save=False)
+            except Exception:  # noqa: BLE001
+                pass
+        self._update_auto_field_enabled()
+
     def _on_auto_field_edited(self, name: str) -> None:
         if self._suppress_override_write:
             return
+        if name == "n_ctx":
+            # A manually entered context is an explicit choice: never let
+            # auto-optimize overwrite it. With auto-optimize on, lock it
+            # automatically; with auto-optimize off, remember it in case the
+            # user switches auto-optimize back on before loading.
+            value = self._get_widget_value(name)
+            if self.auto_opt_chk.isChecked():
+                self._manual_context_pending = False
+                if name not in self._pinned:
+                    self._pin_field(name, value)
+                    return
+            else:
+                self._manual_context_pending = True
         if name not in self._pinned:
             return
         value = self._get_widget_value(name)
@@ -2301,7 +2347,12 @@ class ModelLoadSettingsWidget(QWidget):
         for name, btn in self._lock_buttons.items():
             w = getattr(self, name, None)
             if w is not None:
-                w.setEnabled((not auto) or (name in self._pinned))
+                # Context size stays editable even under auto-optimize: a manual
+                # entry self-locks (see _on_auto_field_edited) instead of being
+                # silently ignored/disabled.
+                w.setEnabled(
+                    name == "n_ctx" or (not auto) or (name in self._pinned)
+                )
             btn.setEnabled(auto)
 
     def _apply_pin_button_states(self) -> None:
@@ -2379,6 +2430,7 @@ class ModelLoadSettingsWidget(QWidget):
 
     def reset_to_auto(self) -> None:
         """Release all locked fields for the current model and re-apply auto."""
+        self._manual_context_pending = False
         if self._model_path is not None:
             try:
                 tune_cache.clear_model_overrides(self._model_path)
@@ -2416,6 +2468,15 @@ class ModelLoadSettingsWidget(QWidget):
     def _on_auto_opt_toggled(self, checked: bool) -> None:
         # Auto-managed fields are driven by the optimizer while enabled;
         # locked (pinned) fields stay editable.
+        if (
+            checked
+            and getattr(self, "_manual_context_pending", False)
+            and hasattr(self, "n_ctx")
+        ):
+            # Keep a context the user entered while auto-optimize was off:
+            # pin it before auto-tune runs so re-enabling auto cannot discard it.
+            self._pin_field("n_ctx", self._get_widget_value("n_ctx"))
+        self._manual_context_pending = False
         self._update_auto_field_enabled()
         if checked:
             if self._model_path is not None:
@@ -2443,6 +2504,7 @@ class ModelLoadSettingsWidget(QWidget):
     def apply_auto_for_model(self, model_path: Path | str, *, refresh_memory: bool = True) -> None:
         if not self.auto_opt_chk.isChecked():
             return
+        self._manual_context_pending = False
         info = self._gguf_info if self._model_path is not None else None
         if refresh_memory:
             try:
@@ -2758,6 +2820,7 @@ class ModelLoadSettingsWidget(QWidget):
                 self._restore_fields_from_config(previous_preset.keys())
         self._model_path = new_path
         self._model_is_link = bool(is_link)
+        self._manual_context_pending = False
         self._gguf_info = None
         self._update_target_model_label()
         if self._model_path is None:

@@ -44,7 +44,7 @@ jobs:
       - name: Ruff (undefined names, syntax errors)
         run: python -m ruff check .
 
-      - name: Mypy (new v0.0.7 modules)
+      - name: Mypy (new v0.0.8 modules)
         run: python -m mypy
 
       - name: Version + changelog consistency

@@ -839,6 +839,17 @@ class LlamaParams:
             args.append("--kv-unified")
         elif kv_unified == "off":
             args.append("--no-kv-unified")
+        elif (
+            kv_unified == "auto"
+            and p.n_parallel
+            and p.n_parallel > 1
+            and not (p.kv_unified_per_slot and p.kv_unified_per_slot > 0)
+        ):
+            # llama.cpp only defaults to unified KV when slots are auto. With an
+            # explicit -np > 1 it would otherwise split -c across slots, so the
+            # user's requested context would silently shrink per request
+            # (e.g. 4096 -> 1024 with 4 slots).
+            args.append("--kv-unified")
         if p.kv_unified_per_slot and p.kv_unified_per_slot > 0:
             add("--kv-unified-per-slot", p.kv_unified_per_slot)
         if p.ctx_checkpoints and p.ctx_checkpoints > 0:

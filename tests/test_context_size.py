@@ -268,9 +268,10 @@ def test_ui_per_model_pinned_context_round_trips(qapp, tmp_path, monkeypatch):
 
     widget, cfg, model = _make_widget(tmp_path, monkeypatch)
     widget.set_model_info(model)
-    # Auto-tune caps at native context; the field is disabled until locked.
+    # Auto-tune caps at native context, but the field stays editable so a manual
+    # entry is never blocked; editing it self-locks the value.
     assert widget.n_ctx.value() == 1024
-    assert not widget.n_ctx.isEnabled()
+    assert widget.n_ctx.isEnabled()
 
     widget._lock_buttons["n_ctx"].setChecked(True)
     widget.n_ctx.setValue(4096)
@@ -287,6 +288,93 @@ def test_ui_per_model_pinned_context_round_trips(qapp, tmp_path, monkeypatch):
     assert params.n_ctx == 4096
     assert params.rope_scaling == "yarn"
     assert params.rope_scale == pytest.approx(4.0)
+
+
+def test_ui_manual_context_entry_self_locks_and_is_honored(qapp, tmp_path, monkeypatch):
+    from ai import server_manager as sm
+    from ai import tune_cache
+
+    widget, cfg, model = _make_widget(tmp_path, monkeypatch)
+    widget.set_model_info(model)
+    assert widget.auto_opt_chk.isChecked()
+    assert widget.n_ctx.value() == 1024
+
+    # Typing a new context while auto-optimize is on must win: the field
+    # self-locks and auto-tune/load refresh must keep the manual value.
+    widget.n_ctx.setValue(8192)
+    assert "n_ctx" in widget._pinned
+    assert widget._lock_buttons["n_ctx"].isChecked()
+    assert tune_cache.get_model_overrides(model).get("n_ctx") == 8192
+
+    cfg.update(widget.to_config_dict(), save=False)
+    assert cfg.get("effective_context_size") == 8192
+    assert cfg.get("n_ctx") == 1024  # global value is not leaked
+
+    params = widget.params()
+    assert params.n_ctx == 8192
+    assert params.rope_scaling == "yarn"
+    assert params.rope_scale == pytest.approx(8.0)
+    assert "-c 8192" in widget.preview_command()
+
+    # The server-side auto refresh path (used by the Models tab load worker)
+    # must keep the manual context too.
+    server = sm.LlamaServer()
+    refreshed = server._refresh_auto_fields(params, model, _fake_hw(), cfg)
+    assert refreshed.n_ctx == 8192
+    assert refreshed.rope_scale == pytest.approx(8.0)
+
+    # Selecting the model again (dialog reopen) restores the locked value.
+    again = type(widget)(cfg, _fake_hw())
+    again.set_model_info(model)
+    assert again.n_ctx.value() == 8192
+    assert "n_ctx" in again._pinned
+    assert again.params().n_ctx == 8192
+
+
+def test_ui_manual_context_survives_reenabling_auto_optimize(qapp, tmp_path, monkeypatch):
+    from ai import tune_cache
+
+    widget, _cfg, model = _make_widget(tmp_path, monkeypatch)
+    widget.set_model_info(model)
+    widget.auto_opt_chk.setChecked(False)
+    widget.n_ctx.setValue(8192)
+    assert widget.n_ctx.value() == 8192
+
+    # Turning auto-optimize back on must not discard the manual entry.
+    widget.auto_opt_chk.setChecked(True)
+    assert "n_ctx" in widget._pinned
+    assert widget.n_ctx.value() == 8192
+    assert tune_cache.get_model_overrides(model).get("n_ctx") == 8192
+    params = widget.params()
+    assert params.n_ctx == 8192
+    assert params.rope_scale == pytest.approx(8.0)
+
+
+def test_ui_manual_context_before_selecting_model_is_global_pin(qapp, tmp_path, monkeypatch):
+    widget, cfg, model = _make_widget(tmp_path, monkeypatch)
+    # No model selected yet; type a context while auto-optimize is on.
+    widget.n_ctx.setValue(4096)
+    assert "n_ctx" in widget._pinned
+    assert cfg.get("n_ctx") == 4096
+    assert "n_ctx" in (cfg.get("auto_pinned_fields") or [])
+
+    widget.set_model_info(model)
+    assert widget.n_ctx.value() == 4096
+    assert widget.params().n_ctx == 4096
+
+
+def test_explicit_parallel_slots_keep_requested_context_unified(tmp_path):
+    from ai.optimizer import LlamaParams
+
+    model = _write_gguf(tmp_path / "tiny.gguf", context_length=8192)
+    auto_args = LlamaParams(n_ctx=4096, n_parallel=4, kv_unified="auto").to_cli_args(model)
+    assert auto_args[auto_args.index("-c") + 1] == "4096"
+    assert "--kv-unified" in auto_args
+
+    # Explicitly disabling unified KV is still respected.
+    off_args = LlamaParams(n_ctx=4096, n_parallel=4, kv_unified="off").to_cli_args(model)
+    assert "--no-kv-unified" in off_args
+    assert "--kv-unified" not in off_args
 
 
 def test_ui_effective_yarn_is_visible_in_label_preview_and_config(qapp, tmp_path, monkeypatch):

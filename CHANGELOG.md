@@ -12,7 +12,7 @@ Release body, and the updater reads it from there).
 
 _Nothing yet — new features and fixes for the next release go here._
 
-## [0.0.7] - 2026-12-28
+## [0.0.8] - 2026-12-28
 
 ### Added
 
@@ -27,6 +27,7 @@ _Nothing yet — new features and fixes for the next release go here._
 - **Unsigned or tampered updates are refused**: the updater rejects releases that are missing `checksums.txt.minisig` or whose checksums signature, trusted comment or installer hash does not verify, and Settings → Updates now shows the specific rejection reason instead of a generic download failure.
 - **Model loading and context reliability**: an explicit `cpu` backend is honored, the actual backend is persisted after fallback, learned `kv_offload` is reused, fallback uses a single `--port`, configured-port conflicts are not retried with safer settings, context verification completion is tracked correctly, effective context/RoPE values are persisted with tolerant boolean parsing, the client context cache can be refreshed, and fallback half-context attempts recompute or clear the automatic YaRN scale.
 - **Per-model context and settings no longer leak**: editing or pinning the context of one model no longer overwrites the global pinned value, and switching or deselecting models with auto-optimize off restores the shared context/settings instead of carrying another model's custom values into the next load.
+- **Manually entered context size is always honored**: the **Context size** field now stays editable while auto-optimize is on, and typing a value immediately locks it for that model so auto-tune and the load refresh can no longer overwrite it. A context entered while auto-optimize is off is kept (and pinned) if auto-optimize is switched back on before loading, and a manual entry made before selecting a model becomes a global pin. When multiple parallel slots are configured explicitly, DevRoom now enables unified KV so llama-server does not divide the requested context across slots (which could turn a requested context into 1024 tokens per request).
 
 ## [0.0.5] - 2026-12-28
 
@@ -43,7 +44,7 @@ _Nothing yet — new features and fixes for the next release go here._
 
 ### Fixed
 
-- **Skipping or snoozing a pre-release no longer hides its final release**: update deferrals keep the full pre-release identity, so skipping `0.0.7-beta` or snoozing it for 24 hours still offers `0.0.7` when it is published. Release names with a hyphen in their delta assets and pre-release installer matching were also corrected.
+- **Skipping or snoozing a pre-release no longer hides its final release**: update deferrals keep the full pre-release identity, so skipping `0.0.8-beta` or snoozing it for 24 hours still offers `0.0.8` when it is published. Release names with a hyphen in their delta assets and pre-release installer matching were also corrected.
 - **Manual update checks no longer drop a concurrently staged update**: updater state is now read, changed and saved atomically under one lock, so **Check for Updates** and the background worker cannot overwrite each other's pending installer or check timestamp.
 - **Emoji and other non-BMP characters no longer corrupt editor positions**: find/replace, inline completion and signature columns, diagnostics underlines/tooltips, bracket matching, word occurrence highlights, duplicate/move/delete line, comment toggling, and cursor restoration now convert correctly between Qt's UTF-16 cursor positions and Python string indices.
 - **Read-only editors stay untouched by smart editing shortcuts**: `Ctrl+/`, duplicate/delete/move line, Tab/Shift+Tab indent/outdent, auto-pair/auto-indent typing, ghost-text and completion insertion now refuse to modify read-only tabs.
@@ -99,8 +100,8 @@ First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · C
 - **Silent auto-update**: DevRoom checks GitHub Releases on startup, downloads the latest installer in the background, verifies its SHA-256 checksum and installs it silently when the app closes (per-user install, no UAC prompt). The release notes are shown once on the first launch of the new version.
 - **Open source**: licensed under GPL-3.0-or-later, free forever — no rebranding, no selling, no closed-source copies (see `NOTICE`).
 
-[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.7...HEAD
-[0.0.7]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.7
+[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.8...HEAD
+[0.0.8]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.8
 [0.0.5]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.5
 [0.0.4]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.4
 [0.0.1]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.1

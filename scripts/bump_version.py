@@ -5,7 +5,7 @@
 
 Usage:
     python scripts/bump_version.py patch|minor|major [--date YYYY-MM-DD]
-    python scripts/bump_version.py --version 0.0.7 [--notes-file notes.md]
+    python scripts/bump_version.py --version 0.0.8 [--notes-file notes.md]
     python scripts/bump_version.py --check
 
 What a bump does (single command, no manual edits):
