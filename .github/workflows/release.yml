@@ -23,6 +23,8 @@ env:
   PYTHON_VERSION: "3.13"
   PYTHONUTF8: "1"
   PYTHONIOENCODING: "utf-8"
+  # Pinned minisign CLI used to sign checksums.txt during release.
+  MINISIGN_VERSION: "2.0.1"
 
 jobs:
   build-release:
@@ -79,6 +81,19 @@ jobs:
           if (-not (Test-Path resources/llama-cpu/llama-server.exe)) { Write-Error "llama-server.exe (cpu) missing after extract"; exit 1 }
           if (-not (Test-Path resources/llama-vulkan/llama-server.exe)) { Write-Error "llama-server.exe (vulkan) missing after extract"; exit 1 }
 
+      - name: Install minisign
+        shell: pwsh
+        run: |
+          $ver = "${{ env.MINISIGN_VERSION }}"
+          $zip = Join-Path $env:RUNNER_TEMP "minisign.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "minisign"
+          curl.exe -fsSL -o $zip "https://github.com/jedisct1/minisign/releases/download/$ver/minisign-$ver-win64.zip"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $exe = Get-ChildItem $dest -Recurse -Filter minisign.exe | Select-Object -First 1
+          if (-not $exe) { Write-Error "minisign.exe not found after extract"; exit 1 }
+          "MINISIGN_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
+          & $exe.FullName -v
+
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
@@ -100,6 +115,35 @@ jobs:
           "Installer: $name ($([math]::Round($size, 1)) MB)"
           "installer_size=$([math]::Round($size, 1))" >> $env:GITHUB_OUTPUT
 
+      - name: Sign checksums.txt with minisign
+        shell: pwsh
+        env:
+          # Full contents of the minisign secret key file (generated with
+          # `minisign -G -E -W`), stored only as a GitHub Actions secret.
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if (-not $env:MINISIGN_SECRET_KEY) {
+            Write-Error "GitHub secret MINISIGN_SECRET_KEY is not set; cannot sign checksums.txt."
+            exit 1
+          }
+          $keyPath = Join-Path $env:RUNNER_TEMP "minisign.key"
+          # Write the key without a BOM so minisign reads the exact file format.
+          $ascii = New-Object System.Text.ASCIIEncoding
+          [System.IO.File]::WriteAllText($keyPath, $env:MINISIGN_SECRET_KEY, $ascii)
+          try {
+            # Default trusted comment = timestamp + filename + prehashed marker.
+            & "$env:MINISIGN_EXE" -S -s $keyPath -m output/checksums.txt -x output/checksums.txt.minisig
+            if ($LASTEXITCODE -ne 0) { Write-Error "minisign signing failed"; exit 1 }
+          } finally {
+            Remove-Item $keyPath -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path output/checksums.txt.minisig)) { Write-Error "checksums.txt.minisig was not created"; exit 1 }
+          # Self-check against the public key hardcoded in the app before publishing.
+          $pub = (python -c "from app.version import MINISIGN_PUBLIC_KEY; print(MINISIGN_PUBLIC_KEY.splitlines()[1])").Trim()
+          & "$env:MINISIGN_EXE" -V -m output/checksums.txt -x output/checksums.txt.minisig -P $pub
+          if ($LASTEXITCODE -ne 0) { Write-Error "Signature self-check failed"; exit 1 }
+          Get-Content output/checksums.txt.minisig
+
       - name: Extract release notes from CHANGELOG.md
         run: python scripts/extract_release_notes.py ${{ steps.ver.outputs.version }} output/release-notes.md
 
@@ -114,15 +158,15 @@ jobs:
           $installerName = Split-Path $setup -Leaf
           $notes = Get-Content output/release-notes.md -Raw
           if (-not $notes.Trim()) { $notes = "DevRoom v$version" }
-          $notes = $notes.Trim() + "`n`n---`n**Download:** ``$installerName`` — Windows 10/11 x64 installer (per-user, silent auto-update built in)`n**Verify:** SHA-256 is in ``checksums.txt```n`n**MADE IN IRAN! · Created by SoloDev**`n"
+          $notes = $notes.Trim() + "`n`n---`n**Download:** ``$installerName`` — Windows 10/11 x64 installer (per-user, silent auto-update built in)`n**Verify:** SHA-256 is in ``checksums.txt``; ``checksums.txt.minisig`` is its minisign signature`n`n**MADE IN IRAN! · Created by SoloDev**`n"
           $notes | Out-File -Encoding utf8 output/release-notes.md
           gh release view $tag --repo ${{ github.repository }} *> $null
           if ($LASTEXITCODE -eq 0) {
             # Re-run on an existing release: refresh notes + assets instead of failing.
             gh release edit $tag --repo ${{ github.repository }} --notes-file output/release-notes.md --latest
-            gh release upload $tag $setup output/checksums.txt --repo ${{ github.repository }} --clobber
+            gh release upload $tag $setup output/checksums.txt output/checksums.txt.minisig --repo ${{ github.repository }} --clobber
           } else {
-            gh release create $tag $setup output/checksums.txt `
+            gh release create $tag $setup output/checksums.txt output/checksums.txt.minisig `
               --repo ${{ github.repository }} `
               --title "DevRoom $tag" `
               --notes-file output/release-notes.md `

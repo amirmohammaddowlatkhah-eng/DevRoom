@@ -1,6 +1,6 @@
 # DevRoom — app/updater/downloader.py
 # Copyright (c) DevRoom Contributors · GPL-3.0-or-later
-"""Download + SHA-256 verification of release assets."""
+"""Download, minisign-signature verification and SHA-256 checks of release assets."""
 from __future__ import annotations
 
 import hashlib
@@ -35,8 +35,8 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def fetch_checksums(url: str, timeout: float = 15.0) -> dict[str, str]:
-    """Download a ``sha256sum``-style checksums file → ``{filename: sha256}``."""
+def fetch_text(url: str, timeout: float = 15.0) -> str:
+    """Download a small text asset (checksums / signature)."""
     import requests
 
     response = requests.get(
@@ -45,8 +45,13 @@ def fetch_checksums(url: str, timeout: float = 15.0) -> dict[str, str]:
         timeout=timeout,
     )
     response.raise_for_status()
+    return response.text
+
+
+def parse_checksums(text: str) -> dict[str, str]:
+    """Parse a ``sha256sum``-style checksums file → ``{filename: sha256}``."""
     result: dict[str, str] = {}
-    for line in response.text.splitlines():
+    for line in str(text or "").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -57,6 +62,40 @@ def fetch_checksums(url: str, timeout: float = 15.0) -> dict[str, str]:
         if len(digest) == 64 and name:
             result[name] = digest
     return result
+
+
+def fetch_checksums(url: str, timeout: float = 15.0) -> dict[str, str]:
+    """Download a ``sha256sum``-style checksums file → ``{filename: sha256}``."""
+    return parse_checksums(fetch_text(url, timeout=timeout))
+
+
+def fetch_signed_checksums(
+    checksums_url: str,
+    signature_url: str,
+    *,
+    timeout: float = 15.0,
+    public_key_text: Optional[str] = None,
+) -> dict[str, str]:
+    """Download checksums + detached minisign signature and verify FIRST.
+
+    The signature is checked against the hardcoded DevRoom public key before
+    the checksums text is parsed or trusted in any way.  Raises
+    :class:`app.updater.minisign.MinisignError` on any signature problem.
+    """
+    from app.updater.minisign import MinisignError, verify_minisign_data
+
+    if not signature_url:
+        raise MinisignError("release has no checksums.txt.minisig signature asset")
+    if public_key_text is None:
+        from app.version import MINISIGN_PUBLIC_KEY
+
+        public_key_text = MINISIGN_PUBLIC_KEY
+    # Download both raw files, but do not parse the checksums until the
+    # detached signature over the exact downloaded bytes has verified.
+    signature_text = fetch_text(signature_url, timeout=timeout)
+    checksums_text = fetch_text(checksums_url, timeout=timeout)
+    verify_minisign_data(checksums_text.encode("utf-8"), signature_text, public_key_text)
+    return parse_checksums(checksums_text)
 
 
 def _is_cancelled(cancel: CancelCallback) -> bool:

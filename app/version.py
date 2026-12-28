@@ -30,6 +30,16 @@ GITHUB_LATEST_API = f"{GITHUB_RELEASES_API}/latest"
 # Release asset naming convention (produced by .github/workflows/release.yml)
 INSTALLER_ASSET_TEMPLATE = "DevRoom-Setup-{version}.exe"
 CHECKSUMS_ASSET_NAME = "checksums.txt"
+CHECKSUMS_SIGNATURE_ASSET_NAME = "checksums.txt.minisig"
+
+# Minisign public key used by the auto-updater to authenticate checksums.txt.
+# The matching secret key is stored only in the GitHub Actions secret
+# MINISIGN_SECRET_KEY (never in the repository). Rotating the key means
+# updating this string and the secret together.
+MINISIGN_PUBLIC_KEY = (
+    "untrusted comment: minisign public key 4412B7A512C3A316\n"
+    "RWQWo8MSpbcSRICzZALn+wpYQkv2XxHbv43sh3c8Yr4EzZNfXlGtCmvY\n"
+)
 
 # Shown in the About dialog and installer metadata.
 TAGLINE = "MADE IN IRAN! · Created by SoloDev"

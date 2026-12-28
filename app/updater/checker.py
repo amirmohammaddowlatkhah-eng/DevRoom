@@ -12,6 +12,7 @@ from app.version import (
     APP_NAME,
     APP_VERSION,
     CHECKSUMS_ASSET_NAME,
+    CHECKSUMS_SIGNATURE_ASSET_NAME,
     GITHUB_LATEST_API,
     GITHUB_OWNER,
     GITHUB_REPO,
@@ -40,6 +41,7 @@ class ReleaseInfo:
     installer_url: Optional[str] = None
     installer_size: int = 0
     checksums_url: Optional[str] = None
+    signature_url: Optional[str] = None
     published_at: str = ""
     mandatory: bool = False
     delta_name: Optional[str] = None
@@ -75,17 +77,23 @@ def _session():
     return session
 
 
-def _pick_installer(assets: list[dict], version: str) -> tuple[Optional[dict], Optional[dict]]:
-    """Choose the installer asset for ``version`` and the checksums asset."""
+def _pick_installer(
+    assets: list[dict], version: str
+) -> tuple[Optional[dict], Optional[dict], Optional[dict]]:
+    """Choose the installer, checksums and checksums-signature assets."""
     installer = None
     expected = f"devroom-setup-{version}.exe".lower()
     fallbacks: list[tuple[tuple[int, int], dict]] = []
     checksums = None
+    signature = None
     for asset in assets:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name") or "")
         lname = name.lower()
+        if lname == CHECKSUMS_SIGNATURE_ASSET_NAME.lower():
+            signature = asset
+            continue
         if lname == CHECKSUMS_ASSET_NAME.lower():
             checksums = asset
             continue
@@ -102,7 +110,7 @@ def _pick_installer(assets: list[dict], version: str) -> tuple[Optional[dict], O
     if installer is None and fallbacks:
         fallbacks.sort(key=lambda pair: pair[0])
         installer = fallbacks[0][1]
-    return installer, checksums
+    return installer, checksums, signature
 
 
 def fetch_latest_release(
@@ -181,7 +189,7 @@ def fetch_latest_release(
         return CheckResponse(status="latest", etag=new_etag, http_status=200)
 
     assets = data.get("assets") or []
-    installer, checksums = _pick_installer(assets, version)
+    installer, checksums, signature = _pick_installer(assets, version)
     delta = _pick_delta(assets, version)
     body = str(data.get("body") or "").strip()
     name = str(data.get("name") or "")
@@ -195,6 +203,7 @@ def fetch_latest_release(
         installer_url=str(installer.get("browser_download_url")) if installer else None,
         installer_size=int(installer.get("size") or 0) if installer else 0,
         checksums_url=str(checksums.get("browser_download_url")) if checksums else None,
+        signature_url=str(signature.get("browser_download_url")) if signature else None,
         published_at=str(data.get("published_at") or ""),
         mandatory=any(marker in lowered for marker in _MANDATORY_MARKERS),
         delta_name=str(delta.get("name")) if delta else None,

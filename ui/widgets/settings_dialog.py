@@ -124,8 +124,16 @@ class _UpdateDownloadWorker(QThread):
             self.failed.emit(str(exc) or type(exc).__name__)
             return
         if pending is None:
+            reason = ""
+            try:
+                from app.updater.controller import last_stage_error
+
+                reason = last_stage_error()
+            except Exception:  # noqa: BLE001
+                reason = ""
             self.failed.emit(
-                "The update could not be downloaded or verified. Check the update log for details."
+                reason
+                or "The update could not be downloaded or verified. Check the update log for details."
             )
             return
         self.finished_ok.emit(pending)

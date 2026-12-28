@@ -17,22 +17,37 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+TESTS = Path(__file__).resolve().parent
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
 
 import pytest  # noqa: E402
 
+from _minisign_test_utils import TEST_PUBLIC_KEY, sign_checksums  # noqa: E402
 from app.updater import checker, controller, state as state_mod  # noqa: E402
 from app.updater.downloader import sha256_file  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _test_minisign_public_key(monkeypatch):
+    import app.version as version_mod
+
+    monkeypatch.setattr(version_mod, "MINISIGN_PUBLIC_KEY", TEST_PUBLIC_KEY)
 
 
 @pytest.fixture()
 def local_server():
     payload = b"DevRoom fake installer payload" * 4096
     digest = hashlib.sha256(payload).hexdigest()
+    checksums_text = f"{digest}  DevRoom-Setup-0.0.6.exe\n"
+    signature_text = sign_checksums(checksums_text)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             if self.path == "/checksums.txt":
-                body = f"{digest}  DevRoom-Setup-0.0.6.exe\n".encode()
+                body = checksums_text.encode()
+            elif self.path == "/checksums.txt.minisig":
+                body = signature_text.encode()
             elif self.path == "/installer.exe":
                 body = payload
             else:
@@ -133,6 +148,7 @@ def test_download_and_stage_reports_full_progress_for_reused_installer(
         installer_url=base + "/installer.exe",
         installer_size=len(payload),
         checksums_url=base + "/checksums.txt",
+        signature_url=base + "/checksums.txt.minisig",
     )
     progress: list[tuple[int, int]] = []
     # First call downloads and verifies the installer.
@@ -173,6 +189,7 @@ def _release() -> checker.ReleaseInfo:
         installer_url="https://example.invalid/DevRoom-Setup-0.0.6.exe",
         installer_size=8 * 1048576,
         checksums_url="https://example.invalid/checksums.txt",
+        signature_url="https://example.invalid/checksums.txt.minisig",
     )
 
 

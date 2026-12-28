@@ -50,6 +50,26 @@ def test_ci_and_release_ergonomics_files_exist():
     pr = (ROOT / ".github/PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
     assert "CHANGELOG.md" in pr and "secrets" in pr.lower()
 
+    # Release workflow signs checksums.txt with minisign (key from Secrets)
+    # and publishes both the checksums and the detached signature.
+    release_yml = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    for needle in (
+        "MINISIGN_SECRET_KEY",
+        "minisign",
+        "checksums.txt.minisig",
+        "output/checksums.txt.minisig",
+    ):
+        assert needle in release_yml, needle
+    install_idx = release_yml.index("gh release create")
+    assert "output/checksums.txt.minisig" in release_yml[install_idx:]
+
+    # The updater's hardcoded public key must be present in app/version.py.
+    from app.version import CHECKSUMS_SIGNATURE_ASSET_NAME, MINISIGN_PUBLIC_KEY
+
+    assert CHECKSUMS_SIGNATURE_ASSET_NAME == "checksums.txt.minisig"
+    assert "untrusted comment: minisign public key" in MINISIGN_PUBLIC_KEY
+    assert len(MINISIGN_PUBLIC_KEY.strip().splitlines()) == 2
+
 
 def test_build_smoke_test_passes():
     smoke = _load_script("build_smoke_test")

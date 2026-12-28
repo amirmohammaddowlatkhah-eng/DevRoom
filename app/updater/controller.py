@@ -5,9 +5,11 @@
 Lifecycle
 ---------
 1. ``bootstrap()`` calls :func:`start_background_update` after the main window
-   is visible.  A daemon thread asks GitHub for the latest release, downloads
-   the installer into ``%APPDATA%/DevRoom/updates`` and verifies its SHA-256.
-   Nothing is shown to the user; failures are only logged.
+   is visible.  A daemon thread asks GitHub for the latest release, verifies
+   the minisign signature of ``checksums.txt`` against the hardcoded public
+   key, downloads the installer into ``%APPDATA%/DevRoom/updates`` and
+   verifies its SHA-256 from those trusted checksums.  Nothing is shown to the
+   user; failures are only logged.
 2. When DevRoom exits normally, ``bootstrap()`` calls
    :func:`apply_pending_update_on_exit`.  A detached helper waits for the
    process to end, runs the installer silently and relaunches DevRoom.
@@ -31,13 +33,19 @@ from app.updater.checker import CheckResponse, ReleaseInfo, fetch_latest_release
 from app.updater.downloader import (
     DownloadCancelled,
     download_file,
-    fetch_checksums,
+    fetch_signed_checksums,
     sha256_file,
 )
 from app.updater.installer import restart_candidates, spawn_apply_update, updates_dir
+from app.updater.minisign import MinisignError
 from app.updater.state import load_state, save_state, update_state
 from app.updater.versioning import is_newer, normalize_version, parse_version, version_key
-from app.version import APP_VERSION, CHECKSUMS_ASSET_NAME, INSTALLER_ASSET_TEMPLATE
+from app.version import (
+    APP_VERSION,
+    CHECKSUMS_ASSET_NAME,
+    CHECKSUMS_SIGNATURE_ASSET_NAME,
+    INSTALLER_ASSET_TEMPLATE,
+)
 
 log = logging.getLogger("devroom.updater")
 
@@ -51,6 +59,23 @@ _THREAD: Optional[threading.Thread] = None
 # download the same installer; serialize staging so they never write the same
 # .part file at once.  The second caller reuses the already verified file.
 _DOWNLOAD_LOCK = threading.Lock()
+# Human-readable reason for the most recent refused/failed staging attempt.
+_LAST_STAGE_ERROR = ""
+
+
+def last_stage_error() -> str:
+    """Return why the last ``download_and_stage`` call refused an update."""
+    return _LAST_STAGE_ERROR
+
+
+def _refuse_update(release: ReleaseInfo, reason: str) -> None:
+    """Record a clear refusal reason, log it and skip the update."""
+    global _LAST_STAGE_ERROR
+    _LAST_STAGE_ERROR = reason
+    log.warning("Refusing update v%s: %s", release.version, reason)
+    _record_update_event(
+        "update", action="rejected", version=release.version, reason=reason
+    )
 
 
 # ── switches ─────────────────────────────────────────────────────────────
@@ -251,19 +276,39 @@ def _download_and_stage_unlocked(
     cancel: CancelFn = None,
     inspect_signature: bool = False,
 ) -> Optional[dict[str, Any]]:
+    global _LAST_STAGE_ERROR
+    _LAST_STAGE_ERROR = ""
     if not release.installer_url or not release.installer_name:
+        _LAST_STAGE_ERROR = f"Release v{release.version} has no installer asset."
         log.warning("Release %s has no installer asset; skipping.", release.version)
         return None
-    if not release.checksums_url:
-        log.warning("Release %s has no %s asset; refusing an unverifiable update.",
-                    release.version, CHECKSUMS_ASSET_NAME)
+    if not release.checksums_url or not release.signature_url:
+        _refuse_update(
+            release,
+            f"release is missing {CHECKSUMS_ASSET_NAME} or "
+            f"{CHECKSUMS_SIGNATURE_ASSET_NAME}; refusing an unverifiable update",
+        )
         return None
 
-    _emit_stage(stage, "Checking release files…")
-    checksums = fetch_checksums(release.checksums_url)
+    # Signature FIRST: checksums.txt is only parsed/trusted after its detached
+    # minisign signature verifies against the hardcoded DevRoom public key.
+    _emit_stage(stage, "Verifying release signature…")
+    try:
+        checksums = fetch_signed_checksums(
+            release.checksums_url, release.signature_url
+        )
+    except MinisignError as exc:
+        _refuse_update(
+            release,
+            f"{CHECKSUMS_SIGNATURE_ASSET_NAME} verification failed: {exc}",
+        )
+        return None
     expected_sha = checksums.get(release.installer_name)
     if not expected_sha:
-        log.warning("No checksum listed for %s; refusing update.", release.installer_name)
+        _refuse_update(
+            release,
+            f"no SHA-256 checksum listed for {release.installer_name}",
+        )
         return None
 
     previous_pending = load_state().get("pending")
@@ -319,10 +364,7 @@ def _download_and_stage_unlocked(
             _emit_stage(stage, "Checking Windows signature…")
             signature = verify_authenticode(dest)
     except ValueError as exc:
-        log.warning("Refusing update: %s", exc)
-        _record_update_event(
-            "update", action="rejected", version=release.version, reason=str(exc)
-        )
+        _refuse_update(release, str(exc))
         return None
     except Exception:  # noqa: BLE001
         log.debug("Signature verification skipped", exc_info=True)

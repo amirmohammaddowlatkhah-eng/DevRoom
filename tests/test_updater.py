@@ -16,11 +16,23 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+TESTS = Path(__file__).resolve().parent
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
 
+from _minisign_test_utils import TEST_PUBLIC_KEY, sign_checksums  # noqa: E402
 from app.updater import changelog as changelog_mod  # noqa: E402
 from app.updater import checker, controller, state as state_mod  # noqa: E402
 from app.updater import versioning  # noqa: E402
 from app.updater.downloader import download_file, fetch_checksums, sha256_file  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _test_minisign_public_key(monkeypatch):
+    """Use the deterministic test public key instead of the release key."""
+    import app.version as version_mod
+
+    monkeypatch.setattr(version_mod, "MINISIGN_PUBLIC_KEY", TEST_PUBLIC_KEY)
 
 
 # ── versioning ───────────────────────────────────────────────────────────
@@ -139,11 +151,15 @@ def test_release_notes_script(tmp_path):
 def local_server(tmp_path):
     payload = b"DevRoom fake installer payload" * 4096
     digest = hashlib.sha256(payload).hexdigest()
+    checksums_text = f"{digest}  DevRoom-Setup-0.0.4.exe\n"
+    signature_text = sign_checksums(checksums_text)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             if self.path == "/checksums.txt":
-                body = f"{digest}  DevRoom-Setup-0.0.4.exe\n".encode()
+                body = checksums_text.encode()
+            elif self.path == "/checksums.txt.minisig":
+                body = signature_text.encode()
             elif self.path == "/installer.exe":
                 body = payload
             else:
@@ -214,6 +230,13 @@ def _release_payload(tag, draft=False, prerelease=False, with_checksums=True):
         assets.append(
             {"name": "checksums.txt", "size": 100, "browser_download_url": "https://example.invalid/checksums.txt"}
         )
+        assets.append(
+            {
+                "name": "checksums.txt.minisig",
+                "size": 220,
+                "browser_download_url": "https://example.invalid/checksums.txt.minisig",
+            }
+        )
     return {
         "tag_name": tag,
         "body": "## Changes\n- Faster startup",
@@ -244,6 +267,7 @@ def test_fetch_latest_release_update(monkeypatch):
     assert result.release.version == "0.0.4"
     assert result.release.installer_name == "DevRoom-Setup-0.0.4.exe"
     assert result.release.checksums_url is not None
+    assert result.release.signature_url == "https://example.invalid/checksums.txt.minisig"
     assert result.release.notes.startswith("## Changes")
     assert result.etag == 'W/"abc"'
     # Never send a conditional header: a stale ETag produced false 304s on GitHub.
@@ -298,6 +322,7 @@ def test_stage_reconcile_and_apply(monkeypatch, tmp_path, local_server):
         installer_url=base + "/installer.exe",
         installer_size=len(payload),
         checksums_url=base + "/checksums.txt",
+        signature_url=base + "/checksums.txt.minisig",
     )
     pending = controller.download_and_stage(release, etag="etag-1")
     assert pending is not None
