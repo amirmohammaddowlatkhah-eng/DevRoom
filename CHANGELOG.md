@@ -10,6 +10,10 @@ Release body, and the updater reads it from there).
 
 ## [Unreleased]
 
+_Nothing yet — new features and fixes for the next release go here._
+
+## [0.0.5] - 2026-12-28
+
 ### Added
 
 - **Manual update in Settings → Updates**: **Check for Updates** now offers an **Update Now!** button when a newer version is available. Clicking it shows a live download progress bar with speed/ETA and clear download → verify → install stages, and when the bar is full displays `Installing new version, please wait.` before closing DevRoom, installing silently with no setup wizard or extra window, and restarting automatically.
@@ -28,12 +32,6 @@ Release body, and the updater reads it from there).
 - **Emoji and other non-BMP characters no longer corrupt editor positions**: find/replace, inline completion and signature columns, diagnostics underlines/tooltips, bracket matching, word occurrence highlights, duplicate/move/delete line, comment toggling, and cursor restoration now convert correctly between Qt's UTF-16 cursor positions and Python string indices.
 - **Read-only editors stay untouched by smart editing shortcuts**: `Ctrl+/`, duplicate/delete/move line, Tab/Shift+Tab indent/outdent, auto-pair/auto-indent typing, ghost-text and completion insertion now refuse to modify read-only tabs.
 - **Editor polish regressions**: smart Home now toggles correctly from the middle of indentation, toggling comments keeps the caret at the same logical position, typing a closing bracket on a whitespace-only line re-indents the whole line (caret anywhere on it) without ever touching lines that contain code, and the release-notes button is disabled when a release has no notes.
-
-## [0.0.5] - 2026-12-27
-
-### Changed
-
-- **New 0.0.5 development line**: started from the complete DevRoom 0.0.4 source tree; no user-facing 0.0.5 changes have been added yet.
 
 ## [0.0.4] - 2026-12-27
 
@@ -85,7 +83,7 @@ First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · C
 - **Silent auto-update**: DevRoom checks GitHub Releases on startup, downloads the latest installer in the background, verifies its SHA-256 checksum and installs it silently when the app closes (per-user install, no UAC prompt). The release notes are shown once on the first launch of the new version.
 - **Open source**: licensed under GPL-3.0-or-later, free forever — no rebranding, no selling, no closed-source copies (see `NOTICE`).
 
-[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.4...HEAD
+[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.5...HEAD
 [0.0.5]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.5
 [0.0.4]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.4
 [0.0.1]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.1
