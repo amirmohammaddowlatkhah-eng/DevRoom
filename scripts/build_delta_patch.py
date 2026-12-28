@@ -6,7 +6,7 @@
 Usage:
     # Build a small patch from a previous extracted app tree to the new one
     python scripts/build_delta_patch.py create <old_dir> <new_dir> <out.zip> \
-        --from-version 0.0.5 --to-version 0.0.6
+        --from-version 0.0.5 --to-version 0.0.7
 
     # Inspect a patch (dry run) or apply it to a target tree
     python scripts/build_delta_patch.py apply <target_dir> <patch.zip> [--dry-run]

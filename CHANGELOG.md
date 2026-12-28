@@ -12,15 +12,19 @@ Release body, and the updater reads it from there).
 
 _Nothing yet — new features and fixes for the next release go here._
 
-## [0.0.6] - 2026-12-28
+## [0.0.7] - 2026-12-28
 
 ### Added
 
 - **Per-model saved load settings**: the Load Settings tab now has a **Save settings for this model** checkbox. Tick it to save the full current load configuration for the selected model and reuse it automatically every time that model is loaded from the Models tab or Command Palette. Presets are isolated per model, updated after a successful fallback load, cleared by **Reset to Auto** or unticking, and never store the API key.
 - **Clearer model context in the UI**: the Models tab now shows a prominent **Your selected model is `<model>`.** banner, and Load Settings displays **Configuring load settings for: `<model>`** so it is always clear which model is being edited.
+- **Shell command approval gate and read-only whitelist**: every agent shell command now asks for approval before running and shows the exact command, working directory and **Allow once** / **Allow always for this command** / **Deny** choices. Safe read-only commands (`ls`, `cat`, `pwd`, `git status`, `git log`, `echo`, `which`, `python --version` and similar) run automatically. The new `shell_execution_mode` setting supports `always_ask` (default), `whitelist_only` and `deny_all`; **Allow always** stores the command in the project's `.devroom/shell_allowlist.json`, and every decision is logged with its timestamp.
+- **External OpenAI-compatible model server**: new `model_server_url` and optional `model_server_api_key` settings let DevRoom use any OpenAI-compatible endpoint instead of the bundled local model. When the URL is set the local `llama-server` is never started, requests go to the normalized `/v1/chat/completions` endpoint, and the API key is sent as `Authorization: Bearer <key>` when present; leaving the URL empty preserves the bundled local model behavior. The Models tab shows a **Local / External** status indicator and a **Test Connection** button that sends a small test request and shows the result.
+- **Signed updates with minisign**: the release workflow signs `checksums.txt` with the release minisign key and publishes `checksums.txt.minisig` alongside it. The auto-updater now verifies the signature against the hardcoded public key **before** trusting `checksums.txt`, then verifies the installer's SHA-256; a missing or invalid signature, tampered checksums or a hash mismatch stops the update with a clear error.
 
 ### Fixed
 
+- **Unsigned or tampered updates are refused**: the updater rejects releases that are missing `checksums.txt.minisig` or whose checksums signature, trusted comment or installer hash does not verify, and Settings → Updates now shows the specific rejection reason instead of a generic download failure.
 - **Model loading and context reliability**: an explicit `cpu` backend is honored, the actual backend is persisted after fallback, learned `kv_offload` is reused, fallback uses a single `--port`, configured-port conflicts are not retried with safer settings, context verification completion is tracked correctly, effective context/RoPE values are persisted with tolerant boolean parsing, the client context cache can be refreshed, and fallback half-context attempts recompute or clear the automatic YaRN scale.
 - **Per-model context and settings no longer leak**: editing or pinning the context of one model no longer overwrites the global pinned value, and switching or deselecting models with auto-optimize off restores the shared context/settings instead of carrying another model's custom values into the next load.
 
@@ -39,7 +43,7 @@ _Nothing yet — new features and fixes for the next release go here._
 
 ### Fixed
 
-- **Skipping or snoozing a pre-release no longer hides its final release**: update deferrals keep the full pre-release identity, so skipping `0.0.6-beta` or snoozing it for 24 hours still offers `0.0.6` when it is published. Release names with a hyphen in their delta assets and pre-release installer matching were also corrected.
+- **Skipping or snoozing a pre-release no longer hides its final release**: update deferrals keep the full pre-release identity, so skipping `0.0.7-beta` or snoozing it for 24 hours still offers `0.0.7` when it is published. Release names with a hyphen in their delta assets and pre-release installer matching were also corrected.
 - **Manual update checks no longer drop a concurrently staged update**: updater state is now read, changed and saved atomically under one lock, so **Check for Updates** and the background worker cannot overwrite each other's pending installer or check timestamp.
 - **Emoji and other non-BMP characters no longer corrupt editor positions**: find/replace, inline completion and signature columns, diagnostics underlines/tooltips, bracket matching, word occurrence highlights, duplicate/move/delete line, comment toggling, and cursor restoration now convert correctly between Qt's UTF-16 cursor positions and Python string indices.
 - **Read-only editors stay untouched by smart editing shortcuts**: `Ctrl+/`, duplicate/delete/move line, Tab/Shift+Tab indent/outdent, auto-pair/auto-indent typing, ghost-text and completion insertion now refuse to modify read-only tabs.
@@ -95,8 +99,8 @@ First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · C
 - **Silent auto-update**: DevRoom checks GitHub Releases on startup, downloads the latest installer in the background, verifies its SHA-256 checksum and installs it silently when the app closes (per-user install, no UAC prompt). The release notes are shown once on the first launch of the new version.
 - **Open source**: licensed under GPL-3.0-or-later, free forever — no rebranding, no selling, no closed-source copies (see `NOTICE`).
 
-[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.6...HEAD
-[0.0.6]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.6
+[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.7...HEAD
+[0.0.7]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.7
 [0.0.5]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.5
 [0.0.4]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.4
 [0.0.1]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.1

@@ -39,7 +39,7 @@ def _test_minisign_public_key(monkeypatch):
 def local_server():
     payload = b"DevRoom fake installer payload" * 4096
     digest = hashlib.sha256(payload).hexdigest()
-    checksums_text = f"{digest}  DevRoom-Setup-0.0.6.exe\n"
+    checksums_text = f"{digest}  DevRoom-Setup-0.0.7.exe\n"
     signature_text = sign_checksums(checksums_text)
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -72,7 +72,7 @@ def local_server():
         server.server_close()
 
 
-def _pending_release(tmp_path, *, version: str = "0.0.6") -> tuple[dict, Path]:
+def _pending_release(tmp_path, *, version: str = "0.0.7") -> tuple[dict, Path]:
     installer = tmp_path / "updates" / f"DevRoom-Setup-{version}.exe"
     installer.parent.mkdir(parents=True, exist_ok=True)
     installer.write_bytes(b"verified installer payload")
@@ -101,7 +101,7 @@ def test_apply_update_now_spawns_silent_helper_and_clears_pending(
 ):
     monkeypatch.setattr(state_mod, "STATE_FILE", tmp_path / "updater_state.json")
     monkeypatch.setattr(controller, "APP_VERSION", "0.0.5")
-    pending, installer = _pending_release(tmp_path, version="0.0.6")
+    pending, installer = _pending_release(tmp_path, version="0.0.7")
     assert controller.pending_update() is not None
 
     calls: list[tuple] = []
@@ -117,7 +117,7 @@ def test_apply_update_now_spawns_silent_helper_and_clears_pending(
     # The helper owns the verified installer now; the marker became notes.
     state = state_mod.load_state()
     assert state["pending"] is None
-    assert state["whats_new"]["version"] == "0.0.6"
+    assert state["whats_new"]["version"] == "0.0.7"
     assert "Manual update" in state["whats_new"]["notes"]
     assert controller.pending_update() is None
     assert controller.apply_update_now() is False
@@ -126,7 +126,7 @@ def test_apply_update_now_spawns_silent_helper_and_clears_pending(
 def test_apply_update_now_keeps_pending_when_helper_fails(monkeypatch, tmp_path):
     monkeypatch.setattr(state_mod, "STATE_FILE", tmp_path / "updater_state.json")
     monkeypatch.setattr(controller, "APP_VERSION", "0.0.5")
-    _pending_release(tmp_path, version="0.0.6")
+    _pending_release(tmp_path, version="0.0.7")
     monkeypatch.setattr(controller, "spawn_apply_update", lambda *a, **k: False)
     assert controller.apply_update_now() is False
     assert controller.pending_update() is not None
@@ -141,10 +141,10 @@ def test_download_and_stage_reports_full_progress_for_reused_installer(
     monkeypatch.setattr(controller, "APP_VERSION", "0.0.1")
     monkeypatch.setattr(controller, "updates_dir", lambda: tmp_path / "updates")
     release = checker.ReleaseInfo(
-        version="0.0.6",
-        tag="v0.0.6",
+        version="0.0.7",
+        tag="v0.0.7",
         notes="notes",
-        installer_name="DevRoom-Setup-0.0.6.exe",
+        installer_name="DevRoom-Setup-0.0.7.exe",
         installer_url=base + "/installer.exe",
         installer_size=len(payload),
         checksums_url=base + "/checksums.txt",
@@ -181,12 +181,12 @@ def _temp_config(tmp_path):
 
 def _release() -> checker.ReleaseInfo:
     return checker.ReleaseInfo(
-        version="0.0.6",
-        tag="v0.0.6",
+        version="0.0.7",
+        tag="v0.0.7",
         notes="## What's new\n- Manual update",
         page_url="https://example.invalid/release",
-        installer_name="DevRoom-Setup-0.0.6.exe",
-        installer_url="https://example.invalid/DevRoom-Setup-0.0.6.exe",
+        installer_name="DevRoom-Setup-0.0.7.exe",
+        installer_url="https://example.invalid/DevRoom-Setup-0.0.7.exe",
         installer_size=8 * 1048576,
         checksums_url="https://example.invalid/checksums.txt",
         signature_url="https://example.invalid/checksums.txt.minisig",
@@ -221,7 +221,7 @@ def test_check_for_updates_reveals_update_now_button(qapp, tmp_path, monkeypatch
         assert not dlg.update_now_btn.isHidden()
         assert dlg.update_now_btn.isEnabled()
         assert "Update available" in dlg.update_status.text()
-        assert "0.0.6" in dlg.update_status.text()
+        assert "0.0.7" in dlg.update_status.text()
         assert dlg._available_release is not None
 
         # No update: the button disappears again.
@@ -246,10 +246,10 @@ def test_prerelease_skip_and_snooze_do_not_affect_stable_release(
     monkeypatch.setattr("app.config.get_config", lambda: cfg)
     beta = replace(
         _release(),
-        version="0.0.6-beta",
-        tag="v0.0.6-beta",
-        installer_name="DevRoom-Setup-0.0.6-beta.exe",
-        installer_url="https://example.invalid/DevRoom-Setup-0.0.6-beta.exe",
+        version="0.0.7-beta",
+        tag="v0.0.7-beta",
+        installer_name="DevRoom-Setup-0.0.7-beta.exe",
+        installer_url="https://example.invalid/DevRoom-Setup-0.0.7-beta.exe",
     )
     stable = _release()
     offered = {"release": beta}
@@ -269,7 +269,7 @@ def test_prerelease_skip_and_snooze_do_not_affect_stable_release(
         # Skipping the beta stores its full identity.
         dlg.skip_version_btn.click()
         qapp.processEvents()
-        assert cfg.get("skipped_update_version") == "0.0.6-beta"
+        assert cfg.get("skipped_update_version") == "0.0.7-beta"
 
         dlg.check_updates_btn.click()
         qapp.processEvents()
@@ -287,10 +287,10 @@ def test_prerelease_skip_and_snooze_do_not_affect_stable_release(
         # Snoozing the stable release only defers the stable identity.
         dlg.remind_later_btn.click()
         qapp.processEvents()
-        assert cfg.get("update_snooze_version") == "0.0.6"
+        assert cfg.get("update_snooze_version") == "0.0.7"
         # Clear the beta skip to check its snooze state in isolation.
         cfg.set("skipped_update_version", "")
-        cfg.set("update_snooze_version", "0.0.6-beta")
+        cfg.set("update_snooze_version", "0.0.7-beta")
         cfg.set("update_snooze_until", time.time() + 3600)
         offered["release"] = beta
         dlg.check_updates_btn.click()
@@ -320,7 +320,7 @@ def test_update_now_progress_then_installing_and_silent_apply(
             progress(10 * 1048576, 10 * 1048576)
         return {
             "version": release.version,
-            "installer": str(tmp_path / "DevRoom-Setup-0.0.6.exe"),
+            "installer": str(tmp_path / "DevRoom-Setup-0.0.7.exe"),
             "installer_name": release.installer_name,
             "notes": release.notes,
         }

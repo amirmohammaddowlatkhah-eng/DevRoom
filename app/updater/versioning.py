@@ -39,7 +39,7 @@ def version_key(text: object) -> str:
     """Return a release identity that keeps the pre-release tag.
 
     ``normalize_version`` intentionally drops pre-release tags for display and
-    installer naming, but ``0.0.6-beta`` and ``0.0.6`` are different releases.
+    installer naming, but ``0.0.7-beta`` and ``0.0.7`` are different releases.
     Keys stored in config (skip/snooze) and compared in updater state use this
     helper so skipping a pre-release does not also skip its final release.
     """

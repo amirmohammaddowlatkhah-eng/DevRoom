@@ -182,8 +182,8 @@ def fetch_latest_release(
         return CheckResponse(status="latest", etag=new_etag, http_status=200)
 
     tag = str(data.get("tag_name") or "").strip()
-    # Keep the pre-release tag for identity/comparison: v0.0.6-beta is not
-    # the same release as v0.0.6 (the latter is still offered as an upgrade).
+    # Keep the pre-release tag for identity/comparison: v0.0.7-beta is not
+    # the same release as v0.0.7 (the latter is still offered as an upgrade).
     version = version_key(tag)
     if not version or not is_newer(version, APP_VERSION):
         return CheckResponse(status="latest", etag=new_etag, http_status=200)

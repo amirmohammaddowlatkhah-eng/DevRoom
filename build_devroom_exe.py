@@ -6,7 +6,7 @@ Run from the repository root:
 The version comes from app/version.py (single source of truth).  Override it
 for one build with the DEVROOM_VERSION / DEVROOM_BUILD environment variables:
 
-    set DEVROOM_VERSION=0.0.6
+    set DEVROOM_VERSION=0.0.7
     set DEVROOM_BUILD=3
     python build_devroom_exe.py
 
