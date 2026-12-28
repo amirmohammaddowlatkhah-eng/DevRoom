@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 TRUNCATION_MARKER = "[TRUNCATED_BY_TOKENS]"
 
 ConfirmCallback = Callable[[str, dict], bool]
+ShellApprovalCallback = Callable[[dict], str]
 StatusCallback = Callable[[str], None]
 CmdStatusCallback = Callable[[bool, str], None]
 ToolEventCallback = Callable[[dict], None]
@@ -70,6 +71,7 @@ class AgentLoop:
         self,
         client: LlamaClient,
         confirm: Optional[ConfirmCallback] = None,
+        shell_approval: Optional[ShellApprovalCallback] = None,
         on_status: Optional[StatusCallback] = None,
         is_cancelled: Optional[Callable[[], bool]] = None,
         on_cmd_status: Optional[CmdStatusCallback] = None,
@@ -80,8 +82,10 @@ class AgentLoop:
         checkpoint_dir=None,
     ) -> None:
         self._client = client
-        # Kept for backward compatibility; tools are always auto-approved now.
+        # Legacy confirmation hook kept for callers; shell commands use the
+        # dedicated three-way approval callback (Allow once / always / Deny).
         self._confirm = confirm
+        self._shell_approval = shell_approval
         self._on_status = on_status or (lambda msg: None)
         self._is_cancelled = is_cancelled or (lambda: False)
         self._on_cmd_status = on_cmd_status or (lambda active, cmd: None)
@@ -584,6 +588,111 @@ class AgentLoop:
             args = {}
         return name, args, call_id
 
+    def _check_shell_command(self, args: dict, root) -> Optional[dict]:
+        """Apply the shell approval gate/whitelist before running run_command.
+
+        Returns an error dict when the command is denied, otherwise ``None``.
+        Scope/path validation is left to the tool itself so obvious escapes
+        keep their specific scope error before any approval prompt is shown.
+        """
+        from pathlib import Path
+
+        from agent.audit import record_shell_decision
+        from agent.shell_gate import (
+            allow_command_for_project,
+            evaluate_shell_command,
+            normalize_shell_mode,
+        )
+        from agent.tools.scope import resolve_project_path
+        from agent.tools.shell_tools import _outside_command_reference
+
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return None
+        cwd_arg = str(args.get("cwd") or "").strip()
+        try:
+            root_path = Path(root)
+            workdir = (
+                resolve_project_path(cwd_arg, must_exist=True, root=root_path)
+                if cwd_arg
+                else root_path
+            )
+        except Exception:  # noqa: BLE001 — the tool reports the scope error
+            return None
+        # Outside-project references are rejected by the tool with a clearer
+        # scope error; do not prompt for commands that cannot run anyway.
+        if _outside_command_reference(command, root_path):
+            return None
+
+        raw_mode = self._config.get("shell_execution_mode", "always_ask")
+        mode = normalize_shell_mode(raw_mode)
+        decision = evaluate_shell_command(command, project_root=root_path, mode=mode)
+
+        def _audit(decision_name: str, reason: str = "") -> None:
+            try:
+                record_shell_decision(
+                    command,
+                    cwd=str(workdir),
+                    project_root=str(root_path),
+                    mode=mode,
+                    decision=decision_name,
+                    reason=reason or decision.reason,
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not record shell decision", exc_info=True)
+
+        if decision.action == "allow":
+            # "whitelist" and "allowlist" are recorded distinctly from a
+            # one-off user approval so the audit trail is easy to read.
+            _audit(decision.source)
+            return None
+
+        if decision.action == "deny":
+            _audit("deny")
+            return {
+                "ok": False,
+                "code": "shell_denied",
+                "error": f"Shell command denied: {decision.reason}",
+            }
+
+        # action == "ask": ask the user through the host callback.
+        callback = self._shell_approval
+        if not callable(callback):
+            reason = "Shell command requires user approval, but no approval handler is available."
+            _audit("deny", reason)
+            return {"ok": False, "code": "shell_denied", "error": reason}
+        request = {
+            "command": command,
+            "cwd": str(workdir),
+            "project_root": str(root_path),
+            "mode": mode,
+            "reason": decision.reason,
+        }
+        try:
+            answer = callback(request)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Shell approval callback failed", exc_info=True)
+            reason = f"Shell approval failed: {exc}"
+            _audit("deny", reason)
+            return {"ok": False, "code": "shell_denied", "error": reason}
+        if isinstance(answer, bool):
+            choice = "once" if answer else "deny"
+        else:
+            choice = str(answer or "deny").strip().lower()
+        if choice in ("once", "allow", "allow_once"):
+            _audit("allow")
+            return None
+        if choice in ("always", "allow_always"):
+            saved = allow_command_for_project(root_path, command)
+            _audit("always", "Approved always for this project." if saved else "Approved once (allowlist save failed).")
+            return None
+        _audit("deny", "Denied by user.")
+        return {
+            "ok": False,
+            "code": "shell_denied",
+            "error": "Shell command denied by the user.",
+        }
+
     def _execute_tool(self, name: str, args: dict) -> dict:
         # Every AI tool call — memory, web, time, file, shell, code — requires a
         # valid project root; otherwise return a clear no-project error.
@@ -663,8 +772,12 @@ class AgentLoop:
             if not tool:
                 return {"ok": False, "error": f"Unknown tool: {name}"}
 
-            # No confirmation prompts: tools run immediately inside the active
-            # project root; the permission policy above can still deny them.
+            # Shell commands pass through the approval gate/whitelist before
+            # running; every other tool runs under the permission policy above.
+            if name == "run_command":
+                gate_error = self._check_shell_command(args, root)
+                if gate_error is not None:
+                    return _finish_tool(gate_error, ok=False)
             try:
                 result = tool.run(**args)
                 value = result if isinstance(result, dict) else {"ok": True, "result": result}

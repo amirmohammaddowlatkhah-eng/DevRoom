@@ -307,6 +307,7 @@ class _AgentWorker(QThread):
     response_ready = Signal(str)
     failed = Signal(str)
     confirm_requested = Signal(str, str)
+    shell_approval_requested = Signal(object)
     cmd_status_changed = Signal(bool, str)
     tool_event = Signal(object)
     context_reset = Signal(object)
@@ -331,15 +332,25 @@ class _AgentWorker(QThread):
 
         self._confirm_event = threading.Event()
         self._confirm_result = False
+        self._shell_event = threading.Event()
+        self._shell_choice = "deny"
 
     def cancel(self) -> None:
         self._cancelled = True
         self._confirm_result = False
         self._confirm_event.set()
+        # Unblock a pending shell approval prompt as a denial.
+        self._shell_choice = "deny"
+        self._shell_event.set()
 
     def provide_confirmation(self, allowed: bool) -> None:
         self._confirm_result = allowed
         self._confirm_event.set()
+
+    def provide_shell_approval(self, choice: str) -> None:
+        """Receive Allow once / Allow always / Deny from the UI thread."""
+        self._shell_choice = str(choice or "deny")
+        self._shell_event.set()
 
     def _confirm_callback(self, tool_name: str, args: dict) -> bool:
         if self._cancelled:
@@ -349,10 +360,20 @@ class _AgentWorker(QThread):
         self._confirm_event.wait()
         return self._confirm_result
 
+    def _shell_approval_callback(self, request: dict) -> str:
+        if self._cancelled:
+            return "deny"
+        self._shell_choice = "deny"
+        self._shell_event.clear()
+        self.shell_approval_requested.emit(request)
+        self._shell_event.wait()
+        return self._shell_choice
+
     def run(self) -> None:
         try:
             loop = AgentLoop(
                 client=self._client,
+                shell_approval=self._shell_approval_callback,
                 on_status=self.status_updated.emit,
                 is_cancelled=lambda: self._cancelled,
                 on_cmd_status=self.cmd_status_changed.emit,
@@ -1994,6 +2015,46 @@ class AIPanel(QWidget):
         if sb:
             sb.setValue(sb.maximum())
 
+    # ── Shell approval prompt ────────────────────────────────────────────
+    def _on_shell_approval_requested(self, request) -> None:
+        """Ask Allow once / Allow always for this command / Deny."""
+        choice = "deny"
+        try:
+            data = request if isinstance(request, dict) else {}
+            command = str(data.get("command") or "")
+            cwd = str(data.get("cwd") or "")
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Allow shell command?")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(
+                "The AI agent wants to run this shell command:\n\n"
+                f"{command}\n\n"
+                f"Working directory:\n{cwd}"
+            )
+            allow_once = box.addButton("Allow once", QMessageBox.ButtonRole.AcceptRole)
+            allow_always = box.addButton(
+                "Allow always for this command", QMessageBox.ButtonRole.ActionRole
+            )
+            deny = box.addButton("Deny", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(deny)
+            box.setEscapeButton(deny)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is allow_once:
+                choice = "once"
+            elif clicked is allow_always:
+                choice = "always"
+            elif clicked is deny or clicked is None:
+                choice = "deny"
+        except Exception:  # noqa: BLE001 — never leave the worker blocked
+            logger.exception("Shell approval prompt failed")
+            choice = "deny"
+        finally:
+            worker = self._worker
+            if worker is not None:
+                worker.provide_shell_approval(choice)
+
     # ── Tool events ──────────────────────────────────────────────────────
     def _on_tool_event(self, event) -> None:
         if not isinstance(event, dict):
@@ -2245,6 +2306,7 @@ class AIPanel(QWidget):
         self._worker.status_updated.connect(self._on_status_updated)
         self._worker.cmd_status_changed.connect(self._on_cmd_status)
         self._worker.tool_event.connect(self._on_tool_event)
+        self._worker.shell_approval_requested.connect(self._on_shell_approval_requested)
         self._worker.context_reset.connect(self._on_context_reset)
         self._worker.usage_updated.connect(self._on_usage_updated)
         self._worker.response_ready.connect(self._on_response_ready)

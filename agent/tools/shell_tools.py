@@ -4,7 +4,8 @@ CMD tool for the agent.
 Runs Windows Command Prompt (cmd.exe) commands via subprocess.  The working
 directory is locked to the active project root; an explicit ``cwd`` that
 escapes the project root is rejected, and obvious absolute/``..`` references
-outside the root are blocked.  No confirmation prompts are shown.
+outside the root are blocked.  Approval prompts / the read-only whitelist are
+enforced by ``agent.shell_gate`` from the agent loop before this tool runs.
 """
 from __future__ import annotations
 
@@ -186,7 +187,9 @@ def register_all(registry: ToolRegistry) -> None:
         name="run_command",
         description=(
             "CMD tool — runs a Windows Command Prompt (cmd.exe) command inside the "
-            "active project root WITHOUT asking for confirmation. The working "
+            "active project root. Read-only whitelisted commands run directly; "
+            "other commands may require user approval according to the shell "
+            "execution setting. The working "
             "directory defaults to the project root and may not point outside it; "
             "commands may only access files within the project root (no absolute "
             "paths or '..' escaping the root). Use it for running Python scripts, "

@@ -334,6 +334,8 @@ DEFAULTS: dict[str, Any] = {
     # safe = read-only · trusted = read/write/shell (default) · full = everything
     "confirm_file_ops": False,
     "confirm_shell_commands": False,
+    # Shell command approval gate: always_ask (default) | whitelist_only | deny_all
+    "shell_execution_mode": "always_ask",
     "allow_web_search": True,
     "agent_permission_mode": "trusted",
     "rag_enabled": True,

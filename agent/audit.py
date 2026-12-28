@@ -83,6 +83,40 @@ def record_tool_audit(
     return entry
 
 
+def record_shell_decision(
+    command: str,
+    *,
+    cwd: str = "",
+    project_root: str = "",
+    mode: str = "",
+    decision: str = "",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Append one shell-approval decision (command, timestamp, decision)."""
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "type": "shell_decision",
+        "tool": "run_command",
+        "command": str(command or ""),
+        "cwd": str(cwd or ""),
+        "project_root": str(project_root or ""),
+        "mode": str(mode or ""),
+        "decision": str(decision or ""),
+        "allowed": str(decision or "") in ("allow", "once", "always", "whitelist", "allowlist"),
+        "reason": str(reason or ""),
+    }
+    try:
+        path = audit_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(entry, ensure_ascii=False)
+        with _LOCK:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+    except Exception:  # noqa: BLE001 — auditing must never break a tool
+        logger.debug("Could not write shell decision audit entry", exc_info=True)
+    return entry
+
+
 def read_recent_audit(limit: int = 50) -> list[dict[str, Any]]:
     path = audit_log_path()
     if not path.is_file():

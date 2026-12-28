@@ -501,6 +501,23 @@ class SettingsDialog(QDialog):
         )
         form.addRow("Agent permissions:", self.agent_permissions)
 
+        self.shell_execution_mode = QComboBox()
+        self.shell_execution_mode.addItem("Always ask (read-only whitelist auto-runs)", "always_ask")
+        self.shell_execution_mode.addItem("Whitelist only (never prompt, deny others)", "whitelist_only")
+        self.shell_execution_mode.addItem("Deny all shell commands", "deny_all")
+        self.shell_execution_mode.setToolTip(
+            "Approval policy for agent shell commands:\n"
+            "• Always ask (default) — safe read-only commands (ls, cat, pwd, git status, "
+            "git log, echo, which, python --version, ...) run directly; every other command "
+            "shows Allow once / Allow always for this command / Deny.\n"
+            "• Whitelist only — only whitelisted or previously allowed commands run; "
+            "everything else is denied without prompting.\n"
+            "• Deny all — no shell command is allowed.\n"
+            "Decisions and 'Allow always' per-project entries are logged/kept under "
+            ".devroom in the project."
+        )
+        form.addRow("Shell execution:", self.shell_execution_mode)
+
         self.rag_enabled = QCheckBox(
             "Use the local project index (RAG) to attach relevant code to agent prompts"
         )
@@ -551,10 +568,12 @@ class SettingsDialog(QDialog):
 
         outer.addWidget(self._section_label("Permissions"))
         self.cmd_status_note = QLabel(
-            "AI actions run without confirmation prompts; the Agent permissions policy above "
-            "decides what is allowed.\n"
-            "Trusted (default): CMD tool (cmd.exe), file tools, downloads and package installs run.\n"
-            "Safe: read-only. Full: everything. All calls are recorded in the agent audit log."
+            "Shell commands follow the Shell execution policy above: read-only whitelisted "
+            "commands run directly; other commands ask for Allow once / Allow always / Deny "
+            "(or are denied outright in Whitelist only / Deny all modes).\n"
+            "The Agent permissions policy still applies: Safe = read-only, Trusted (default) = "
+            "read/edit/shell, Full = everything. Shell approvals and decisions are logged in "
+            "the agent audit log; 'Allow always' entries are saved in .devroom/shell_allowlist.json."
         )
         self.cmd_status_note.setWordWrap(True)
         self.cmd_status_note.setStyleSheet("color: #a6e3a1; font-size: 11px;")
@@ -2019,6 +2038,11 @@ class SettingsDialog(QDialog):
         self._select_combo_data(
             self.agent_permissions, cfg.get("agent_permission_mode", "trusted"), "trusted"
         )
+        self._select_combo_data(
+            self.shell_execution_mode,
+            cfg.get("shell_execution_mode", "always_ask"),
+            "always_ask",
+        )
         self.rag_enabled.setChecked(cfg.get_bool("rag_enabled", True))
         self.inline_suggestions.setChecked(cfg.get_bool("inline_suggestions", True))
         self._set_spin(
@@ -2230,6 +2254,7 @@ class SettingsDialog(QDialog):
             "ai_editor_mode": self.ai_mode.currentData(),
             "tool_mode": self.tools_mode.currentData(),
             "agent_permission_mode": self.agent_permissions.currentData() or "trusted",
+            "shell_execution_mode": self.shell_execution_mode.currentData() or "always_ask",
             "rag_enabled": self.rag_enabled.isChecked(),
             "inline_suggestions": self.inline_suggestions.isChecked(),
             "inline_debug": self.inline_debug.isChecked(),
