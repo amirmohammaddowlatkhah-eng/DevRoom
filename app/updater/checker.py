@@ -16,14 +16,14 @@ from app.version import (
     GITHUB_OWNER,
     GITHUB_REPO,
 )
-from app.updater.versioning import is_newer, normalize_version
+from app.updater.versioning import is_newer, normalize_version, version_key
 
 log = logging.getLogger("devroom.updater")
 
 USER_AGENT = f"{APP_NAME}-Updater/{APP_VERSION} (+https://github.com/{GITHUB_OWNER}/{GITHUB_REPO})"
 _INSTALLER_RE = re.compile(r"^DevRoom-Setup-(?P<ver>.+)\.exe$", re.IGNORECASE)
 _DELTA_RE = re.compile(
-    r"^DevRoom-Delta-(?P<from>.+)-to-(?P<to>.+)\.zip$", re.IGNORECASE
+    r"^DevRoom-Delta-(?P<from>.+?)-to-(?P<to>.+)\.zip$", re.IGNORECASE
 )
 _MANDATORY_MARKERS = ("[mandatory]", "[required]", "<!-- mandatory -->")
 
@@ -174,7 +174,9 @@ def fetch_latest_release(
         return CheckResponse(status="latest", etag=new_etag, http_status=200)
 
     tag = str(data.get("tag_name") or "").strip()
-    version = normalize_version(tag)
+    # Keep the pre-release tag for identity/comparison: v0.0.6-beta is not
+    # the same release as v0.0.6 (the latter is still offered as an upgrade).
+    version = version_key(tag)
     if not version or not is_newer(version, APP_VERSION):
         return CheckResponse(status="latest", etag=new_etag, http_status=200)
 

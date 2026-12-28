@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.constants import USER_DATA_ROOT
 
@@ -59,6 +59,19 @@ def save_state(state: dict[str, Any]) -> None:
             tmp.replace(STATE_FILE)
         except Exception as exc:  # noqa: BLE001
             log.debug("Could not write updater state: %s", exc)
+
+
+def update_state(mutator: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+    """Atomically read, mutate in place and persist the updater state.
+
+    The module lock is held for the whole read-modify-write cycle so a
+    concurrent check and background staging cannot overwrite each other.
+    """
+    with _LOCK:
+        state = load_state()
+        mutator(state)
+        save_state(state)
+        return state
 
 
 def touch_last_check(state: dict[str, Any] | None = None) -> None:

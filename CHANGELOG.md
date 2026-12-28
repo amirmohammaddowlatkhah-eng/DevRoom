@@ -21,6 +21,14 @@ Release body, and the updater reads it from there).
 - **Inline find/replace and editor polish**: a floating Find/Replace overlay (`Ctrl+F`, `Ctrl+H`, `F3`/`Shift+F3`, match case, whole word, Replace and Replace All) highlights every match, the editor right-click menu adds Find/Replace and line operations, function completions insert `()` automatically, and typing a closing bracket dedents to its opening bracket's indentation.
 - **Parameter hints (signature help)**: typing `(` or `,` inside a Python call shows a floating Jedi-powered signature popup with the active parameter highlighted, parameter/overload indicators, `Ctrl+Shift+Space` to cycle overloads, and `Esc` to dismiss. It also handles unfinished single-line or multiline calls and appears automatically after accepting a function completion.
 
+### Fixed
+
+- **Skipping or snoozing a pre-release no longer hides its final release**: update deferrals keep the full pre-release identity, so skipping `0.0.6-beta` or snoozing it for 24 hours still offers `0.0.6` when it is published. Release names with a hyphen in their delta assets and pre-release installer matching were also corrected.
+- **Manual update checks no longer drop a concurrently staged update**: updater state is now read, changed and saved atomically under one lock, so **Check for Updates** and the background worker cannot overwrite each other's pending installer or check timestamp.
+- **Emoji and other non-BMP characters no longer corrupt editor positions**: find/replace, inline completion and signature columns, diagnostics underlines/tooltips, bracket matching, word occurrence highlights, duplicate/move/delete line, comment toggling, and cursor restoration now convert correctly between Qt's UTF-16 cursor positions and Python string indices.
+- **Read-only editors stay untouched by smart editing shortcuts**: `Ctrl+/`, duplicate/delete/move line, Tab/Shift+Tab indent/outdent, auto-pair/auto-indent typing, ghost-text and completion insertion now refuse to modify read-only tabs.
+- **Editor polish regressions**: smart Home now toggles correctly from the middle of indentation, toggling comments keeps the caret at the same logical position, typing a closing bracket on a whitespace-only line re-indents the whole line (caret anywhere on it) without ever touching lines that contain code, and the release-notes button is disabled when a release has no notes.
+
 ## [0.0.5] - 2026-12-27
 
 ### Changed

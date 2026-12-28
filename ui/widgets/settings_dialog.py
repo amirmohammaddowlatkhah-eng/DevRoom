@@ -1384,9 +1384,9 @@ class SettingsDialog(QDialog):
             self.auto_update,
             self.update_channel,
             self.verify_signature,
-            self.show_changelog_btn,
         ):
             widget.setEnabled(enabled)
+        self.show_changelog_btn.setEnabled(enabled and bool(self._current_notes()))
         if enabled:
             self.check_updates_btn.setEnabled(True)
             # The Update Now! button is only usable while a release is offered.
@@ -1478,14 +1478,14 @@ class SettingsDialog(QDialog):
         """Return ``(skipped, snoozed, snooze_until)`` for the offered release."""
         release = self._available_release
         try:
-            from app.updater.versioning import normalize_version
+            from app.updater.versioning import version_key
 
             cfg = get_config()
-            target = normalize_version(getattr(release, "version", ""))
+            target = version_key(getattr(release, "version", ""))
             skipped = bool(target) and (
-                normalize_version(cfg.get("skipped_update_version", "")) == target
+                version_key(cfg.get("skipped_update_version", "")) == target
             )
-            snooze_version = normalize_version(cfg.get("update_snooze_version", ""))
+            snooze_version = version_key(cfg.get("update_snooze_version", ""))
             try:
                 until = float(cfg.get("update_snooze_until", 0.0) or 0.0)
             except (TypeError, ValueError):
@@ -1497,13 +1497,13 @@ class SettingsDialog(QDialog):
 
     def _clear_update_deferral(self) -> None:
         try:
-            from app.updater.versioning import normalize_version
+            from app.updater.versioning import version_key
 
             cfg = get_config()
-            version = normalize_version(self._update_download_version)
-            if version and normalize_version(cfg.get("skipped_update_version", "")) == version:
+            version = version_key(self._update_download_version)
+            if version and version_key(cfg.get("skipped_update_version", "")) == version:
                 cfg.set("skipped_update_version", "")
-            if version and normalize_version(cfg.get("update_snooze_version", "")) == version:
+            if version and version_key(cfg.get("update_snooze_version", "")) == version:
                 cfg.set("update_snooze_version", "")
                 cfg.set("update_snooze_until", 0.0)
         except Exception:  # noqa: BLE001
@@ -1816,10 +1816,10 @@ class SettingsDialog(QDialog):
             return
         until = time.time() + 24 * 3600
         try:
-            from app.updater.versioning import normalize_version
+            from app.updater.versioning import version_key
 
             cfg = get_config()
-            cfg.set("update_snooze_version", normalize_version(getattr(release, "version", "")))
+            cfg.set("update_snooze_version", version_key(getattr(release, "version", "")))
             cfg.set("update_snooze_until", until)
         except Exception:  # noqa: BLE001
             logger.exception("Could not save update reminder")
@@ -1837,10 +1837,10 @@ class SettingsDialog(QDialog):
         if release is None:
             return
         try:
-            from app.updater.versioning import normalize_version
+            from app.updater.versioning import version_key
 
             get_config().set(
-                "skipped_update_version", normalize_version(getattr(release, "version", ""))
+                "skipped_update_version", version_key(getattr(release, "version", ""))
             )
         except Exception:  # noqa: BLE001
             logger.exception("Could not save skipped update version")

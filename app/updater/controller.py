@@ -35,8 +35,8 @@ from app.updater.downloader import (
     sha256_file,
 )
 from app.updater.installer import restart_candidates, spawn_apply_update, updates_dir
-from app.updater.state import load_state, save_state
-from app.updater.versioning import is_newer, normalize_version, parse_version
+from app.updater.state import load_state, save_state, update_state
+from app.updater.versioning import is_newer, normalize_version, parse_version, version_key
 from app.version import APP_VERSION, CHECKSUMS_ASSET_NAME, INSTALLER_ASSET_TEMPLATE
 
 log = logging.getLogger("devroom.updater")
@@ -168,12 +168,16 @@ def check_now(timeout: float = 10.0) -> CheckResponse:
         state.get("etag"), timeout=timeout, channel=_update_channel()
     )
     if response.status in ("latest", "not_modified", "update"):
-        state["last_check"] = __import__("time").time()
-        if response.status == "update" and response.release is not None:
-            state["etag"] = response.etag
-        elif response.etag:
-            state["etag"] = response.etag
-        save_state(state)
+        # Merge the check result under the state lock: the background worker
+        # may have staged a verified installer while this check was waiting.
+        def _record_check(state: dict[str, Any]) -> None:
+            state["last_check"] = __import__("time").time()
+            if response.status == "update" and response.release is not None:
+                state["etag"] = response.etag
+            elif response.etag:
+                state["etag"] = response.etag
+
+        update_state(_record_check)
     return response
 
 
@@ -201,12 +205,12 @@ def update_deferred_reason(version: object) -> str:
         from app.config import get_config
 
         cfg = get_config()
-        target = normalize_version(version)
+        target = version_key(version)
         if not target:
             return ""
-        if normalize_version(cfg.get("skipped_update_version", "")) == target:
+        if version_key(cfg.get("skipped_update_version", "")) == target:
             return "skipped"
-        snooze_version = normalize_version(cfg.get("update_snooze_version", ""))
+        snooze_version = version_key(cfg.get("update_snooze_version", ""))
         try:
             until = float(cfg.get("update_snooze_until", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -324,9 +328,7 @@ def _download_and_stage_unlocked(
         log.debug("Signature verification skipped", exc_info=True)
 
     _emit_stage(stage, "Preparing silent installer…")
-    state = load_state()
-    state["etag"] = etag if etag is not None else state.get("etag")
-    state["pending"] = {
+    pending: dict[str, Any] = {
         "version": release.version,
         "notes": release.notes,
         "page_url": release.page_url,
@@ -336,16 +338,21 @@ def _download_and_stage_unlocked(
         "staged_at": __import__("time").time(),
     }
     if signature is not None:
-        state["pending"]["signature"] = signature
-    save_state(state)
+        pending["signature"] = signature
+
+    def _record_pending(state: dict[str, Any]) -> None:
+        state["etag"] = etag if etag is not None else state.get("etag")
+        state["pending"] = pending
+
+    update_state(_record_pending)
     # A newer release replaces any older staged installer: remove the stale
     # file so the updates folder does not accumulate old installers.
     if isinstance(previous_pending, dict):
         old_installer = previous_pending.get("installer")
-        old_version = normalize_version(previous_pending.get("version"))
+        old_version = version_key(previous_pending.get("version"))
         if (
             old_installer
-            and old_version != normalize_version(release.version)
+            and old_version != version_key(release.version)
             and Path(str(old_installer)) != dest
         ):
             try:
@@ -361,7 +368,7 @@ def _download_and_stage_unlocked(
         release.version,
         " (reused verified installer)" if reused else "",
     )
-    return state["pending"]
+    return pending
 
 
 def _expected_installer_name(version: str) -> str:
@@ -374,11 +381,13 @@ def _worker() -> None:
         state = reconcile_state()
         existing_pending = pending_update()
         response = fetch_latest_release(state.get("etag"), channel=_update_channel())
-        state = load_state()
-        state["last_check"] = __import__("time").time()
-        if response.etag:
-            state["etag"] = response.etag
-        save_state(state)
+
+        def _record_check(state: dict[str, Any]) -> None:
+            state["last_check"] = __import__("time").time()
+            if response.etag:
+                state["etag"] = response.etag
+
+        update_state(_record_check)
 
         if response.status == "not_modified":
             log.info("Update check: not modified (cached).")
@@ -397,8 +406,8 @@ def _worker() -> None:
             return
         if (
             isinstance(existing_pending, dict)
-            and normalize_version(existing_pending.get("version"))
-            == normalize_version(release.version)
+            and version_key(existing_pending.get("version"))
+            == version_key(release.version)
         ):
             log.info("Update v%s is already downloaded and staged for the next exit.", release.version)
             return
@@ -428,14 +437,15 @@ def _mark_pending_applied(pending: dict[str, Any]) -> None:
     # Remove the "pending" marker so a failed install doesn't loop: the notes
     # stay in "whats_new"; if the install didn't happen the new check on the
     # next launch simply downloads again.
-    state = load_state()
-    state["whats_new"] = {
-        "version": normalize_version(pending.get("version")),
-        "notes": pending.get("notes") or "",
-        "page_url": pending.get("page_url") or "",
-    }
-    state["pending"] = None
-    save_state(state)
+    def _remember_applied(state: dict[str, Any]) -> None:
+        state["whats_new"] = {
+            "version": normalize_version(pending.get("version")),
+            "notes": pending.get("notes") or "",
+            "page_url": pending.get("page_url") or "",
+        }
+        state["pending"] = None
+
+    update_state(_remember_applied)
 
 
 def apply_pending_update_on_exit() -> bool:

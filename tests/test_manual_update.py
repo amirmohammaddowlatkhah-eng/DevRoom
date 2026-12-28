@@ -9,6 +9,7 @@ import os
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -215,6 +216,75 @@ def test_check_for_updates_reveals_update_now_button(qapp, tmp_path, monkeypatch
         qapp.processEvents()
         assert dlg.update_now_btn.isHidden()
         assert "latest version" in dlg.update_status.text()
+    finally:
+        dlg.deleteLater()
+
+
+def test_prerelease_skip_and_snooze_do_not_affect_stable_release(
+    qapp, tmp_path, monkeypatch
+):
+    sd, dlg = _dialog(tmp_path, monkeypatch)
+    cfg = sd.get_config()
+    monkeypatch.setattr(sd, "get_config", lambda: cfg)
+    monkeypatch.setattr("app.config.get_config", lambda: cfg)
+    beta = replace(
+        _release(),
+        version="0.0.6-beta",
+        tag="v0.0.6-beta",
+        installer_name="DevRoom-Setup-0.0.6-beta.exe",
+        installer_url="https://example.invalid/DevRoom-Setup-0.0.6-beta.exe",
+    )
+    stable = _release()
+    offered = {"release": beta}
+    monkeypatch.setattr(
+        "app.updater.check_now",
+        lambda timeout=10.0: checker.CheckResponse(
+            status="update", release=offered["release"], etag="etag-2"
+        ),
+    )
+    try:
+        dlg.show()
+        qapp.processEvents()
+        dlg.check_updates_btn.click()
+        qapp.processEvents()
+        assert dlg._available_release is beta
+
+        # Skipping the beta stores its full identity.
+        dlg.skip_version_btn.click()
+        qapp.processEvents()
+        assert cfg.get("skipped_update_version") == "0.0.6-beta"
+
+        dlg.check_updates_btn.click()
+        qapp.processEvents()
+        assert dlg._update_available_skipped is True
+        assert dlg.update_now_btn.text() == "Install Anyway"
+
+        # The later stable release with the same numbers must still be offered.
+        offered["release"] = stable
+        dlg.check_updates_btn.click()
+        qapp.processEvents()
+        assert dlg._update_available_skipped is False
+        assert dlg.update_now_btn.text() == "Update Now!"
+        assert "Update available" in dlg.update_status.text()
+
+        # Snoozing the stable release only defers the stable identity.
+        dlg.remind_later_btn.click()
+        qapp.processEvents()
+        assert cfg.get("update_snooze_version") == "0.0.6"
+        # Clear the beta skip to check its snooze state in isolation.
+        cfg.set("skipped_update_version", "")
+        cfg.set("update_snooze_version", "0.0.6-beta")
+        cfg.set("update_snooze_until", time.time() + 3600)
+        offered["release"] = beta
+        dlg.check_updates_btn.click()
+        qapp.processEvents()
+        assert "Reminder is snoozed" in dlg.update_status.text()
+
+        offered["release"] = stable
+        dlg.check_updates_btn.click()
+        qapp.processEvents()
+        assert "Update available" in dlg.update_status.text()
+        assert "snoozed" not in dlg.update_status.text()
     finally:
         dlg.deleteLater()
 

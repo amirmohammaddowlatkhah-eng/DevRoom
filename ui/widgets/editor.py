@@ -98,6 +98,56 @@ _C_LIKE_SUFFIXES = {
 _PYTHON_SUFFIXES = {".py", ".pyw", ".pyi"}
 
 
+def _utf16_len(text: str) -> int:
+    """Length of ``text`` in UTF-16 code units (the unit used by Qt cursors)."""
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _py_to_qt_pos(text: str, index: int) -> int:
+    """Convert a Python string index into a Qt text-cursor position."""
+    index = max(0, min(int(index), len(text)))
+    return _utf16_len(text[:index])
+
+
+def _qt_to_py_pos(text: str, qt_pos: int) -> int:
+    """Convert a Qt text-cursor position into a Python string index."""
+    units = text.encode("utf-16-le", errors="surrogatepass")
+    cut = min(len(units), max(0, int(qt_pos)) * 2)
+    cut -= cut % 2
+    if cut <= 0:
+        return 0
+    if cut >= len(units):
+        return len(text)
+    return len(units[:cut].decode("utf-16-le", errors="surrogatepass"))
+
+
+def _py_spans_to_qt(text: str, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Convert sorted, non-overlapping Python spans to Qt positions in one pass."""
+    result: list[tuple[int, int]] = []
+    last_py = 0
+    last_qt = 0
+    text_len = len(text)
+    for start, end in spans:
+        start = max(last_py, min(int(start), text_len))
+        end = max(start, min(int(end), text_len))
+        last_qt += _utf16_len(text[last_py:start])
+        start_qt = last_qt
+        last_qt += _utf16_len(text[start:end])
+        last_py = end
+        result.append((start_qt, last_qt))
+    return result
+
+
+def _utf8_byte_col_to_py_col(text: str, byte_col: int) -> int:
+    """Convert an AST UTF-8 byte column into a Python character index."""
+    if byte_col <= 0:
+        return 0
+    raw = text.encode("utf-8")
+    if byte_col >= len(raw):
+        return len(text)
+    return len(raw[:byte_col].decode("utf-8", errors="ignore"))
+
+
 def _python_context_at(source: str, pos: int) -> str:
     """Return ``"code"``, ``"string"`` or ``"comment"`` at a text offset.
 
@@ -624,14 +674,15 @@ def _analyze_python_diagnostics(source: str) -> list[DiagnosticItem]:
     diagnostics: list[DiagnosticItem] = []
     if not source.strip():
         return diagnostics
+    lines = source.splitlines()
 
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
         line = exc.lineno or 1
-        col = max(0, (exc.offset or 1) - 1)
-        lines = source.splitlines()
-        line_len = len(lines[line - 1]) if 1 <= line <= len(lines) else col + 1
+        line_text = lines[line - 1] if 1 <= line <= len(lines) else ""
+        col = _py_to_qt_pos(line_text, max(0, (exc.offset or 1) - 1))
+        line_len = _utf16_len(line_text)
         diagnostics.append(
             DiagnosticItem(
                 line=line,
@@ -699,8 +750,15 @@ def _analyze_python_diagnostics(source: str) -> list[DiagnosticItem]:
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id not in defined:
                 line = getattr(node, "lineno", 1)
-                col = getattr(node, "col_offset", 0)
-                end_col = getattr(node, "end_col_offset", col + len(node.id))
+                col_bytes = getattr(node, "col_offset", 0)
+                end_bytes = getattr(node, "end_col_offset", col_bytes + len(node.id))
+                line_text = lines[line - 1] if 1 <= line <= len(lines) else ""
+                col = _py_to_qt_pos(
+                    line_text, _utf8_byte_col_to_py_col(line_text, col_bytes)
+                )
+                end_col = _py_to_qt_pos(
+                    line_text, _utf8_byte_col_to_py_col(line_text, end_bytes)
+                )
                 key = (line, node.id)
                 if key not in seen_lines:
                     seen_lines.add(key)
@@ -963,7 +1021,7 @@ class EditorWidget(QPlainTextEdit):
         if not block.isValid():
             return
         cursor = QTextCursor(block)
-        target_col = min(max(0, col - 1), len(block.text()))
+        target_col = min(max(0, col - 1), _utf16_len(block.text()))
         cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.MoveAnchor, target_col)
         self.setTextCursor(cursor)
         self.centerCursor()
@@ -984,6 +1042,9 @@ class EditorWidget(QPlainTextEdit):
             self.viewport().update()
 
     def _accept_ghost_text(self) -> None:
+        if self.isReadOnly():
+            self.clear_ghost_text()
+            return
         if not self._ghost_text:
             return
         suggestion = self._ghost_text
@@ -1036,7 +1097,8 @@ class EditorWidget(QPlainTextEdit):
             rev = self.document().revision()
             if rev == self._context_cache_rev and pos == self._context_cache_pos:
                 return self._context_cache_value
-            value = _python_context_at(self.toPlainText(), pos)
+            source = self.toPlainText()
+            value = _python_context_at(source, _qt_to_py_pos(source, pos))
         except Exception:  # noqa: BLE001
             return "code"
         self._context_cache_rev = rev
@@ -1190,7 +1252,8 @@ class EditorWidget(QPlainTextEdit):
     # ── Word-level IntelliSense Popup (VS Code style) ────────────────────
     def _current_word_prefix(self) -> str:
         cursor = self.textCursor()
-        line_text = cursor.block().text()[:cursor.columnNumber()]
+        block_text = cursor.block().text()
+        line_text = block_text[:_qt_to_py_pos(block_text, cursor.columnNumber())]
         m = _WORD_PREFIX_RE.search(line_text)
         return m.group(1) if m else ""
 
@@ -1201,8 +1264,10 @@ class EditorWidget(QPlainTextEdit):
         try:
             import jedi
             cursor = self.textCursor()
+            block_text = cursor.block().text()
+            column = _qt_to_py_pos(block_text, cursor.columnNumber())
             script = jedi.Script(code=source, path=str(self.file_path))
-            completions = script.complete(cursor.blockNumber() + 1, cursor.columnNumber())
+            completions = script.complete(cursor.blockNumber() + 1, column)
             for c in completions[:25]:
                 if not c.name.startswith("__"):
                     kind = c.type if c.type in ("function", "class", "module", "param", "keyword") else "variable"
@@ -1279,6 +1344,9 @@ class EditorWidget(QPlainTextEdit):
         self._completer_popup.show()
 
     def _insert_completion_word(self, word: str) -> None:
+        if self.isReadOnly():
+            self._completer_popup.hide()
+            return
         self._hide_signature_help()
         prefix = self._current_word_prefix()
         cursor = self.textCursor()
@@ -1364,7 +1432,7 @@ class EditorWidget(QPlainTextEdit):
             return []
         cursor = self.textCursor()
         line = cursor.blockNumber() + 1
-        col = cursor.columnNumber()
+        col = _qt_to_py_pos(cursor.block().text(), cursor.columnNumber())
         text = self.toPlainText()
         path = str(self.file_path)
         try:
@@ -1372,7 +1440,7 @@ class EditorWidget(QPlainTextEdit):
             signatures = list(script.get_signatures(line, col))
             if signatures:
                 return signatures
-            pos = cursor.position()
+            pos = _qt_to_py_pos(text, cursor.position())
             if _unclosed_paren_depth(text[:pos]) > 0:
                 # Temporarily balance an unfinished call so Jedi can resolve it.
                 probe = text[:pos] + ")" + text[pos:]
@@ -1500,11 +1568,12 @@ class EditorWidget(QPlainTextEdit):
         matches: list[tuple[int, int]] = []
         if pattern is not None:
             text = self.toPlainText()
-            matches = [
+            spans = [
                 (match.start(), match.end())
                 for match in pattern.finditer(text)
                 if match.end() > match.start()
             ]
+            matches = _py_spans_to_qt(text, spans)
         self._find_matches = matches
         if not matches:
             self._find_index = -1
@@ -1597,7 +1666,7 @@ class EditorWidget(QPlainTextEdit):
             cursor.endEditBlock()
         finally:
             self._suspend_find_refresh = False
-        anchor = start + len(replacement)
+        anchor = start + _utf16_len(replacement)
         self._find_index = -1
         self._find_matches = []
         self._update_find_matches(select=False)
@@ -1641,7 +1710,8 @@ class EditorWidget(QPlainTextEdit):
     def _attribute_partial(self) -> Optional[str]:
         """Return the partial attribute after ``expr.`` or ``None`` outside one."""
         cursor = self.textCursor()
-        line_before = cursor.block().text()[:cursor.columnNumber()]
+        block_text = cursor.block().text()
+        line_before = block_text[:_qt_to_py_pos(block_text, cursor.columnNumber())]
         stripped = line_before.lstrip()
         if stripped.startswith("from ") and len(stripped.split()) >= 2:
             if stripped.split()[1].startswith("."):
@@ -1658,10 +1728,9 @@ class EditorWidget(QPlainTextEdit):
             import jedi
 
             cursor = self.textCursor()
+            column = _qt_to_py_pos(cursor.block().text(), cursor.columnNumber())
             script = jedi.Script(code=self.toPlainText(), path=str(self.file_path))
-            for completion in script.complete(
-                cursor.blockNumber() + 1, cursor.columnNumber()
-            ):
+            for completion in script.complete(cursor.blockNumber() + 1, column):
                 name = completion.name
                 if name.startswith("__") or name in seen:
                     continue
@@ -1720,7 +1789,7 @@ class EditorWidget(QPlainTextEdit):
             return
         cursor = QTextCursor(first)
         cursor.setPosition(
-            last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor
+            last.position() + _utf16_len(last.text()), QTextCursor.MoveMode.KeepAnchor
         )
         self.setTextCursor(cursor)
 
@@ -1729,6 +1798,8 @@ class EditorWidget(QPlainTextEdit):
 
     def toggle_comment(self) -> None:
         """Comment or uncomment the current line / selected lines."""
+        if self.isReadOnly():
+            return
         doc = self.document()
         cursor = self.textCursor()
         had_selection = cursor.hasSelection()
@@ -1747,6 +1818,7 @@ class EditorWidget(QPlainTextEdit):
             block.text().lstrip().startswith(token) for block in targets
         )
         edit = QTextCursor(doc)
+        new_col = saved_col
         edit.beginEditBlock()
         for block in targets:
             text = block.text()
@@ -1762,9 +1834,13 @@ class EditorWidget(QPlainTextEdit):
                 c.setPosition(block.position() + idx)
                 c.setPosition(block.position() + idx + remove, QTextCursor.MoveMode.KeepAnchor)
                 c.removeSelectedText()
+                if not had_selection and block.blockNumber() == start and saved_col > idx:
+                    new_col = max(idx, saved_col - remove)
             else:
                 c.setPosition(block.position() + indent)
                 c.insertText(token + " ")
+                if not had_selection and block.blockNumber() == start and saved_col >= indent:
+                    new_col = saved_col + len(token) + 1
         edit.endEditBlock()
         if had_selection:
             self._select_block_range(start, end)
@@ -1772,11 +1848,13 @@ class EditorWidget(QPlainTextEdit):
             block = doc.findBlockByNumber(start)
             if block.isValid():
                 c = QTextCursor(block)
-                c.setPosition(block.position() + min(saved_col, len(block.text())))
+                c.setPosition(
+                    block.position() + min(new_col, _utf16_len(block.text()))
+                )
                 self.setTextCursor(c)
 
     def _indent_selected_lines(self) -> bool:
-        if not self.textCursor().hasSelection():
+        if self.isReadOnly() or not self.textCursor().hasSelection():
             return False
         start, end = self._selected_block_range()
         pad = " " * self._editor_tab_size()
@@ -1792,6 +1870,8 @@ class EditorWidget(QPlainTextEdit):
         return True
 
     def _outdent_selected_lines(self) -> bool:
+        if self.isReadOnly():
+            return False
         cursor = self.textCursor()
         had_selection = cursor.hasSelection()
         start, end = self._selected_block_range()
@@ -1824,12 +1904,14 @@ class EditorWidget(QPlainTextEdit):
             if block.isValid():
                 col = max(0, cursor.columnNumber() - removed.get(start, 0))
                 c = QTextCursor(block)
-                c.setPosition(block.position() + min(col, len(block.text())))
+                c.setPosition(block.position() + min(col, _utf16_len(block.text())))
                 self.setTextCursor(c)
         return bool(removed)
 
     def duplicate_lines(self) -> None:
         """Duplicate the current line or selected lines directly below."""
+        if self.isReadOnly():
+            return
         cursor = self.textCursor()
         had_selection = cursor.hasSelection()
         saved_col = cursor.columnNumber()
@@ -1842,11 +1924,11 @@ class EditorWidget(QPlainTextEdit):
         selection = QTextCursor(doc)
         selection.setPosition(first.position())
         selection.setPosition(
-            last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor
+            last.position() + _utf16_len(last.text()), QTextCursor.MoveMode.KeepAnchor
         )
         text = selection.selectedText().replace("\u2029", "\n")
         edit = QTextCursor(doc)
-        edit.setPosition(last.position() + len(last.text()))
+        edit.setPosition(last.position() + _utf16_len(last.text()))
         edit.beginEditBlock()
         edit.insertText("\n" + text)
         edit.endEditBlock()
@@ -1858,11 +1940,13 @@ class EditorWidget(QPlainTextEdit):
             block = doc.findBlockByNumber(new_start)
             if block.isValid():
                 c = QTextCursor(block)
-                c.setPosition(block.position() + min(saved_col, len(block.text())))
+                c.setPosition(block.position() + min(saved_col, _utf16_len(block.text())))
                 self.setTextCursor(c)
 
     def delete_lines(self) -> None:
         """Delete the current line or every selected line."""
+        if self.isReadOnly():
+            return
         start, end = self._selected_block_range()
         doc = self.document()
         first = doc.findBlockByNumber(start)
@@ -1874,11 +1958,11 @@ class EditorWidget(QPlainTextEdit):
             edit.setPosition(first.position())
             edit.setPosition(last.next().position(), QTextCursor.MoveMode.KeepAnchor)
         elif first.previous().isValid():
-            edit.setPosition(first.previous().position() + len(first.previous().text()))
-            edit.setPosition(last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor)
+            edit.setPosition(first.previous().position() + _utf16_len(first.previous().text()))
+            edit.setPosition(last.position() + _utf16_len(last.text()), QTextCursor.MoveMode.KeepAnchor)
         else:
             edit.setPosition(first.position())
-            edit.setPosition(last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor)
+            edit.setPosition(last.position() + _utf16_len(last.text()), QTextCursor.MoveMode.KeepAnchor)
         edit.beginEditBlock()
         edit.removeSelectedText()
         edit.endEditBlock()
@@ -1890,6 +1974,8 @@ class EditorWidget(QPlainTextEdit):
 
     def move_lines(self, direction: int) -> bool:
         """Move the current line or selected lines up (``-1``) or down (``+1``)."""
+        if self.isReadOnly():
+            return False
         start, end = self._selected_block_range()
         doc = self.document()
         if direction < 0 and start == 0:
@@ -1903,11 +1989,13 @@ class EditorWidget(QPlainTextEdit):
         if not first.isValid() or not last.isValid():
             return False
         start_col = max(0, cursor.selectionStart() - first.position())
-        end_col = min(cursor.selectionEnd() - last.position(), len(last.text()))
+        end_col = min(
+            cursor.selectionEnd() - last.position(), _utf16_len(last.text())
+        )
         selection = QTextCursor(doc)
         selection.setPosition(first.position())
         selection.setPosition(
-            last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor
+            last.position() + _utf16_len(last.text()), QTextCursor.MoveMode.KeepAnchor
         )
         text = selection.selectedText().replace("\u2029", "\n")
         if direction < 0:
@@ -1923,7 +2011,7 @@ class EditorWidget(QPlainTextEdit):
         edit = QTextCursor(doc)
         edit.setPosition(region_first.position())
         edit.setPosition(
-            region_last.position() + len(region_last.text()),
+            region_last.position() + _utf16_len(region_last.text()),
             QTextCursor.MoveMode.KeepAnchor,
         )
         edit.beginEditBlock()
@@ -1935,23 +2023,29 @@ class EditorWidget(QPlainTextEdit):
             return True
         c = QTextCursor(new_first)
         if had_selection:
-            c.setPosition(new_first.position() + min(start_col, len(new_first.text())))
             c.setPosition(
-                new_last.position() + min(end_col, len(new_last.text())),
+                new_first.position() + min(start_col, _utf16_len(new_first.text()))
+            )
+            c.setPosition(
+                new_last.position() + min(end_col, _utf16_len(new_last.text())),
                 QTextCursor.MoveMode.KeepAnchor,
             )
         else:
-            c.setPosition(new_first.position() + min(start_col, len(new_first.text())))
+            c.setPosition(
+                new_first.position() + min(start_col, _utf16_len(new_first.text()))
+            )
         self.setTextCursor(c)
         return True
 
     def _handle_enter_inside_pair(self, tab_size: int) -> bool:
         """Split ``(|)`` / ``[|]`` / ``{|}`` into an indented block on Enter."""
+        if self.isReadOnly():
+            return False
         cursor = self.textCursor()
         if cursor.hasSelection() or self._cursor_context() != "code":
             return False
         block_text = cursor.block().text()
-        col = cursor.columnNumber()
+        col = _qt_to_py_pos(block_text, cursor.columnNumber())
         if col <= 0 or col >= len(block_text):
             return False
         if _OPEN_BRACKETS.get(block_text[col - 1]) != block_text[col]:
@@ -1974,7 +2068,10 @@ class EditorWidget(QPlainTextEdit):
         text = block.text()
         indent = len(text) - len(text.lstrip(" \t"))
         column = cursor.columnNumber()
-        target = 0 if column == indent else indent
+        if column == 0 or column > indent:
+            target = indent
+        else:
+            target = 0
         if target == column:
             return
         pos = block.position() + target
@@ -1986,20 +2083,24 @@ class EditorWidget(QPlainTextEdit):
 
     def _dedent_for_closing_bracket(self, char: str) -> bool:
         """Dedent a whitespace-only line to match its opening bracket's line."""
+        if self.isReadOnly():
+            return False
         cursor = self.textCursor()
         if cursor.hasSelection() or char not in _CLOSE_BRACKETS:
             return False
         block = cursor.block()
-        line_before = block.text()[:cursor.columnNumber()]
-        if line_before.strip():
+        block_text = block.text()
+        if block_text.strip():
+            # Never touch a line that already contains code, even when the
+            # caret sits before its first non-whitespace character.
             return False
-        pos = cursor.position()
         text = self.toPlainText()
+        py_pos = _qt_to_py_pos(text, cursor.position())
         opener = _CLOSE_BRACKETS[char]
         depth = 1
         match_pos = -1
-        lower = max(0, pos - 200000)
-        for index in range(pos - 1, lower - 1, -1):
+        lower = max(0, py_pos - 200000)
+        for index in range(py_pos - 1, lower - 1, -1):
             current = text[index]
             if current == char:
                 depth += 1
@@ -2010,17 +2111,20 @@ class EditorWidget(QPlainTextEdit):
                     break
         if match_pos < 0:
             return False
-        opener_block = self.document().findBlock(match_pos)
+        opener_block = self.document().findBlock(_py_to_qt_pos(text, match_pos))
         if not opener_block.isValid():
             return False
         opener_text = opener_block.text()
         target_indent = opener_text[:len(opener_text) - len(opener_text.lstrip(" \t"))]
-        if target_indent == line_before:
+        if (
+            target_indent == block_text
+            and cursor.columnNumber() == len(target_indent)
+        ):
             return False
         edit = QTextCursor(block)
         edit.setPosition(block.position())
         edit.setPosition(
-            block.position() + len(line_before), QTextCursor.MoveMode.KeepAnchor
+            block.position() + _utf16_len(block_text), QTextCursor.MoveMode.KeepAnchor
         )
         edit.insertText(target_indent)
         new_cursor = QTextCursor(self.document())
@@ -2063,17 +2167,12 @@ class EditorWidget(QPlainTextEdit):
         cursor = self.textCursor()
         if cursor.hasSelection():
             return []
-        pos = cursor.position()
-        doc = self.document()
-        right = doc.characterAt(pos) if pos < doc.characterCount() - 1 else ""
-        left = doc.characterAt(pos - 1) if pos > 0 else ""
-        if left not in _ALL_BRACKETS and right not in _ALL_BRACKETS:
-            return []
         text = self.toPlainText()
+        pos = _qt_to_py_pos(text, cursor.position())
         candidates: list[tuple[int, str]] = []
-        if pos < len(text) and (text[pos] in _OPEN_BRACKETS or text[pos] in _CLOSE_BRACKETS):
+        if pos < len(text) and text[pos] in _ALL_BRACKETS:
             candidates.append((pos, text[pos]))
-        if pos > 0 and (text[pos - 1] in _OPEN_BRACKETS or text[pos - 1] in _CLOSE_BRACKETS):
+        if pos > 0 and text[pos - 1] in _ALL_BRACKETS:
             candidates.append((pos - 1, text[pos - 1]))
         for index, char in candidates:
             if char in _CLOSE_BRACKETS:
@@ -2086,7 +2185,7 @@ class EditorWidget(QPlainTextEdit):
                     elif text[i] == opener:
                         depth -= 1
                         if depth == 0:
-                            return [i, index]
+                            return [_py_to_qt_pos(text, i), _py_to_qt_pos(text, index)]
             else:
                 closer = _OPEN_BRACKETS[char]
                 depth = 1
@@ -2097,16 +2196,16 @@ class EditorWidget(QPlainTextEdit):
                     elif text[i] == closer:
                         depth -= 1
                         if depth == 0:
-                            return [index, i]
+                            return [_py_to_qt_pos(text, index), _py_to_qt_pos(text, i)]
         return []
 
     def _word_under_cursor(self) -> tuple[str, int, int]:
-        """Return the identifier under the caret and its column span."""
+        """Return the identifier under the caret and its UTF-16 column span."""
         cursor = self.textCursor()
         if cursor.hasSelection():
             return "", -1, -1
         block_text = cursor.block().text()
-        col = cursor.columnNumber()
+        col = _qt_to_py_pos(block_text, cursor.columnNumber())
         if not block_text:
             return "", -1, -1
 
@@ -2126,7 +2225,11 @@ class EditorWidget(QPlainTextEdit):
         word = block_text[start:end]
         if len(word) < 2:
             return "", -1, -1
-        return word, start, end
+        return (
+            word,
+            _py_to_qt_pos(block_text, start),
+            _py_to_qt_pos(block_text, end),
+        )
 
     # ── AI Debug Line-by-Line Animation ──────────────────────────────────
     def start_debug_scan_animation(self) -> None:
@@ -2417,7 +2520,7 @@ class EditorWidget(QPlainTextEdit):
             block = self.document().findBlockByNumber(diag.line - 1)
             if not block.isValid():
                 continue
-            line_len = len(block.text())
+            line_len = _utf16_len(block.text())
             start_col = min(diag.col, max(0, line_len - 1)) if line_len > 0 else 0
             end_col = min(max(diag.end_col, start_col + 1), line_len) if line_len > 0 else 0
 
@@ -2465,15 +2568,22 @@ class EditorWidget(QPlainTextEdit):
                 pattern = re.compile(
                     rf"(?<![A-Za-z0-9_]){re.escape(word)}(?![A-Za-z0-9_])"
                 )
+                spans = [
+                    (match.start(), match.end())
+                    for match in pattern.finditer(document_text)
+                ]
+                # One linear pass keeps highlighting fast in large files.
+                # Convert one extra span so skipping the word at the caret
+                # still leaves up to 400 highlighted occurrences.
                 occurrences = 0
-                for match in pattern.finditer(document_text):
-                    if match.start() == current_abs:
+                for match_start, match_end in _py_spans_to_qt(document_text, spans[:401]):
+                    if match_start == current_abs:
                         continue
                     occ = QTextEdit.ExtraSelection()
                     occ.format.setBackground(QColor(occurrence_tint))
                     oc = QTextCursor(self.document())
-                    oc.setPosition(match.start())
-                    oc.setPosition(match.end(), QTextCursor.MoveMode.KeepAnchor)
+                    oc.setPosition(match_start)
+                    oc.setPosition(match_end, QTextCursor.MoveMode.KeepAnchor)
                     occ.cursor = oc
                     extra_selections.append(occ)
                     occurrences += 1
@@ -2518,8 +2628,9 @@ class EditorWidget(QPlainTextEdit):
     def _replace_text_preserving_cursor(self, text: str) -> None:
         """Replace the document text without triggering change handlers, keeping the cursor."""
         cursor = self.textCursor()
-        anchor = min(cursor.anchor(), len(text))
-        pos = min(cursor.position(), len(text))
+        text_len = _utf16_len(text)
+        anchor = min(cursor.anchor(), text_len)
+        pos = min(cursor.position(), text_len)
         self.blockSignals(True)
         try:
             self.setPlainText(text)
@@ -2585,6 +2696,7 @@ class EditorWidget(QPlainTextEdit):
         key = event.key()
         mods = event.modifiers()
         tab_size = self._editor_tab_size()
+        read_only = self.isReadOnly()
 
         # Inline AI Prompt shortcut (Ctrl+I)
         if key == Qt.Key.Key_I and (mods & Qt.KeyboardModifier.ControlModifier):
@@ -2705,11 +2817,12 @@ class EditorWidget(QPlainTextEdit):
             self._handle_smart_home(bool(mods & Qt.KeyboardModifier.ShiftModifier))
             return
 
-        if key == Qt.Key.Key_Backspace and not mods:
+        if key == Qt.Key.Key_Backspace and not mods and not read_only:
             cursor = self.textCursor()
             if not cursor.hasSelection():
                 col = cursor.columnNumber()
-                line_before = cursor.block().text()[:col]
+                block_text = cursor.block().text()
+                line_before = block_text[:_qt_to_py_pos(block_text, col)]
                 if col > 0 and line_before.strip() == "" and col % tab_size == 0:
                     cursor.movePosition(
                         QTextCursor.MoveOperation.Left,
@@ -2724,7 +2837,7 @@ class EditorWidget(QPlainTextEdit):
             ):
                 return
 
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not mods:
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not mods and not read_only:
             self._completer_popup.hide()
             self._hide_signature_help()
             self.clear_ghost_text()
@@ -2750,6 +2863,7 @@ class EditorWidget(QPlainTextEdit):
             key in (Qt.Key.Key_ParenRight, Qt.Key.Key_BracketRight, Qt.Key.Key_BraceRight)
             and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
             and get_config().get_bool("editor_auto_indent", True)
+            and not read_only
         ):
             closing_char = {
                 Qt.Key.Key_ParenRight: ")",
@@ -2769,6 +2883,7 @@ class EditorWidget(QPlainTextEdit):
             key in closing_keys
             and not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
             and get_config().get_bool("editor_auto_close_pairs", True)
+            and not read_only
             and self._skip_closing_char(closing_keys[Qt.Key(key)])
         ):
             self._completer_popup.hide()
@@ -2786,6 +2901,7 @@ class EditorWidget(QPlainTextEdit):
             key in pairs
             and not (mods & Qt.KeyboardModifier.ControlModifier)
             and get_config().get_bool("editor_auto_close_pairs", True)
+            and not read_only
         ):
             self._completer_popup.hide()
             open_ch, close_ch = pairs[Qt.Key(key)]
@@ -2801,19 +2917,26 @@ class EditorWidget(QPlainTextEdit):
                     self._schedule_signature_help()
             return
 
-        if key == Qt.Key.Key_Tab and mods == Qt.KeyboardModifier.ShiftModifier:
+        if key == Qt.Key.Key_Tab and mods == Qt.KeyboardModifier.ShiftModifier and not read_only:
             self._outdent_selected_lines()
             return
 
-        if key == Qt.Key.Key_Tab and not mods and self.textCursor().hasSelection():
+        if (
+            key == Qt.Key.Key_Tab
+            and not mods
+            and self.textCursor().hasSelection()
+            and not read_only
+        ):
             self._indent_selected_lines()
             return
 
-        if key == Qt.Key.Key_Tab and not mods:
+        if key == Qt.Key.Key_Tab and not mods and not read_only:
             self.textCursor().insertText(" " * tab_size)
             return
 
         super().keyPressEvent(event)
+        if read_only:
+            return
 
         txt = event.text()
         if txt in ("(", ",") and self._cursor_context() == "code":
