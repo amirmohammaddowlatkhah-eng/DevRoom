@@ -54,6 +54,12 @@ AUTO_HARDWARE_FIELDS: tuple[str, ...] = (
     "swa_full",
 )
 
+# Extra memory-related fields that auto-tune does not own (so manual config
+# values stay untouched), but which a successful fallback may have changed
+# (e.g. -nkvo for KV cache in RAM). Only saved/restored when a fallback
+# actually needed a different value than the configured one.
+LEARNED_EXTRA_FIELDS: tuple[str, ...] = ("kv_offload",)
+
 
 _TRAIN_CTX_CACHE: dict[tuple[str, int, int], int] = {}
 _TRAIN_CTX_CACHE_LIMIT = 64
@@ -1155,17 +1161,26 @@ class LlamaParams:
             pinned_names, pinned_values = resolve_pinned_fields(config, model_path)
             plan: _AutoPlan | None = None
             if auto_hw:
-                plan = _build_plan(model_path, hw)
+                plan = _build_plan(model_path, hw, config=config)
                 tuned = _params_from_plan(plan)
-                apply_learned_params(tuned, model_path, hw, skip=pinned_names)
+                learned_saved = apply_learned_params(
+                    tuned, model_path, hw, skip=pinned_names
+                )
                 for name in AUTO_HARDWARE_FIELDS:
                     if name in pinned_names:
                         continue
                     setattr(params, name, getattr(tuned, name))
+                if learned_saved:
+                    learned_fields = learned_auto_params(model_path, hw)
+                    for name in LEARNED_EXTRA_FIELDS:
+                        if name in pinned_names or name not in learned_fields:
+                            continue
+                        if hasattr(params, name):
+                            setattr(params, name, getattr(tuned, name))
 
             if params.auto_arch_preset_enabled(config):
                 if plan is None:
-                    plan = _build_plan(model_path, hw)
+                    plan = _build_plan(model_path, hw, config=config)
                 arch = plan.architecture
                 if arch and arch != "unknown":
                     try:
@@ -1218,6 +1233,9 @@ class LlamaParams:
                     continue
                 setattr(params, name, value)
         if model_path is not None:
+            # A full settings snapshot explicitly saved for this model is the
+            # final source of truth (used by panel, palette and direct loads).
+            apply_model_preset(params, model_path)
             # Single source of truth for effective context/RoPE resolution.
             try:
                 from ai.load_plan import resolve_load_plan
@@ -1498,7 +1516,32 @@ def _plan_cache_matches_memory(plan: _AutoPlan, hw: HardwareProfile) -> bool:
     return True
 
 
-def _build_plan(model_path: Path | str, hw: HardwareProfile, info=None) -> _AutoPlan:
+def _plan_backend(hw: HardwareProfile, config=None) -> str:
+    """Backend the plan must be tuned for (honoring an explicit CPU/GPU choice)."""
+    raw = None
+    if config is not None:
+        try:
+            raw = config.get("backend", "auto")
+        except Exception:  # noqa: BLE001
+            raw = None
+    if hasattr(raw, "value"):
+        raw = raw.value
+    backend = str(raw or "auto").strip().lower()
+    if backend in ("cuda", "vulkan", "cpu"):
+        return backend
+    try:
+        return hw.recommended_backend().value
+    except Exception:  # noqa: BLE001
+        return "auto"
+
+
+def _build_plan(
+    model_path: Path | str,
+    hw: HardwareProfile,
+    info=None,
+    *,
+    config=None,
+) -> _AutoPlan:
     """Compute (or load from cache) the memory/performance plan for one model.
 
     Results are cached by (model fingerprint, hardware fingerprint, backend)
@@ -1515,10 +1558,7 @@ def _build_plan(model_path: Path | str, hw: HardwareProfile, info=None) -> _Auto
             info = None
 
     resolved = Path(model_path)
-    try:
-        backend = hw.recommended_backend().value
-    except Exception:  # noqa: BLE001
-        backend = "auto"
+    backend = _plan_backend(hw, config)
 
     cached_plan: Optional[_AutoPlan] = None
     try:
@@ -2057,6 +2097,58 @@ def _params_from_plan(plan: _AutoPlan) -> LlamaParams:
     )
 
 
+_PRESET_SKIP_FIELDS = frozenset({"api_key"})
+
+
+def preset_params_from_params(params: "LlamaParams") -> dict[str, Any]:
+    """JSON-safe snapshot of every load setting for a per-model preset."""
+    data: dict[str, Any] = {}
+    for f in fields(LlamaParams):
+        if f.name in _PRESET_SKIP_FIELDS:
+            continue
+        value = getattr(params, f.name, None)
+        if isinstance(value, (bool, int, float, str)) or value is None:
+            data[f.name] = value
+    return data
+
+
+def apply_model_preset(params: "LlamaParams", model_path: Path | str | None) -> bool:
+    """Overlay a saved per-model settings preset onto ``params``.
+
+    Returns True when a preset existed and at least one field was applied.
+    Secret fields (``api_key``) are never stored in or loaded from presets.
+    """
+    if model_path is None:
+        return False
+    try:
+        from ai import tune_cache
+
+        saved = tune_cache.get_model_preset(model_path)
+    except Exception:  # noqa: BLE001
+        saved = {}
+    if not isinstance(saved, dict) or not saved:
+        return False
+    applied = False
+    for name, value in saved.items():
+        if name in _PRESET_SKIP_FIELDS or not hasattr(params, name):
+            continue
+        try:
+            default = getattr(params, name)
+            if isinstance(default, bool):
+                value = bool(value)
+            elif isinstance(default, int):
+                value = int(value)
+            elif isinstance(default, float):
+                value = float(value)
+            elif isinstance(default, str):
+                value = "" if value is None else str(value)
+        except (TypeError, ValueError):
+            continue
+        setattr(params, name, value)
+        applied = True
+    return applied
+
+
 def resolve_pinned_fields(config, model_path: Path | str | None) -> tuple[set[str], dict[str, Any]]:
     """Return (pinned field names, explicit per-model pinned values).
 
@@ -2105,7 +2197,7 @@ def learned_auto_params(model_path: Path | str, hw: HardwareProfile) -> dict[str
         return {}
     learned = {
         name: raw[name]
-        for name in AUTO_HARDWARE_FIELDS
+        for name in AUTO_HARDWARE_FIELDS + LEARNED_EXTRA_FIELDS
         if name in raw and raw[name] is not None
     }
     # Older versions could save a "successful" load with a tiny context (e.g.
@@ -2171,9 +2263,11 @@ def auto_tune_details(
     model_path: Path | str,
     hw: HardwareProfile,
     info=None,
+    *,
+    config=None,
 ) -> AutoTuneDetails:
     """Hardware-tuned params + explanation + whether learned settings were used."""
-    plan = _build_plan(model_path, hw, info)
+    plan = _build_plan(model_path, hw, info, config=config)
     params = _params_from_plan(plan)
     learned = apply_learned_params(params, model_path, hw)
     lines = list(plan.explanation or [])
@@ -2196,20 +2290,22 @@ def auto_tune_details(
     )
 
 
-def explain_auto_tune(model_path: Path | str, hw: HardwareProfile, info=None) -> list[str]:
+def explain_auto_tune(
+    model_path: Path | str, hw: HardwareProfile, info=None, *, config=None
+) -> list[str]:
     """Return the human-readable reasons for the chosen auto settings."""
     try:
-        return list(_build_plan(model_path, hw, info).explanation or [])
+        return list(_build_plan(model_path, hw, info, config=config).explanation or [])
     except Exception:  # noqa: BLE001
         return []
 
 
-def optimize(model_path: Path | str, hw: HardwareProfile) -> LlamaParams:
+def optimize(model_path: Path | str, hw: HardwareProfile, *, config=None) -> LlamaParams:
     """
     Compute safe default inference parameters for the current hardware/model.
     Uses GGUF metadata (training context, layers, KV geometry) when available.
     """
-    plan = _build_plan(model_path, hw)
+    plan = _build_plan(model_path, hw, config=config)
     return LlamaParams(
         n_ctx=plan.n_ctx,
         n_gpu_layers=plan.n_gpu_layers,
@@ -2225,13 +2321,14 @@ def hardware_tuned_params(
     info=None,
     *,
     use_learned: bool = True,
+    config=None,
 ) -> LlamaParams:
     """Return the complete hardware-aware tuning profile for a model.
 
     Applies the last successful load settings for this model/hardware on top
     of the computed plan so a fallback that worked once is reused directly.
     """
-    params = _params_from_plan(_build_plan(model_path, hw, info))
+    params = _params_from_plan(_build_plan(model_path, hw, info, config=config))
     if use_learned:
         apply_learned_params(params, model_path, hw)
     return params
@@ -2243,6 +2340,7 @@ def auto_tune(
     info=None,
     *,
     include_architecture: bool = True,
+    config=None,
 ) -> LlamaParams:
     """
     Pick the best load settings for one model on the user's hardware.
@@ -2252,7 +2350,7 @@ def auto_tune(
     with architecture-specific recommendations (reasoning format, embedding
     mode, vision projector, model-recommended sampling).
     """
-    plan = _build_plan(model_path, hw, info)
+    plan = _build_plan(model_path, hw, info, config=config)
     params = _params_from_plan(plan)
     apply_learned_params(params, model_path, hw)
     if not include_architecture or not plan.architecture or plan.architecture == "unknown":
@@ -2260,7 +2358,12 @@ def auto_tune(
 
     try:
         overrides = suggested_architecture_params(
-            plan.architecture, plan.info, hw, model_path, plan=plan
+            plan.architecture,
+            plan.info,
+            hw,
+            model_path,
+            plan=plan,
+            config=config,
         )
     except Exception:  # noqa: BLE001
         overrides = {}
@@ -2353,14 +2456,18 @@ def build_fallback_attempts(
         attempts.append((candidate, candidate_backend))
 
     total_layers = 0
+    train_ctx = 0
     try:
         from ai.gguf import inspect_gguf
 
         info = inspect_gguf(model_path)
         if info is not None and getattr(info, "is_valid", False):
             total_layers = int(getattr(info, "block_count", 0) or 0)
+            train_ctx = max(0, int(getattr(info, "context_length", 0) or 0))
     except Exception:  # noqa: BLE001
         total_layers = 0
+        train_ctx = 0
+    original_ctx = int(getattr(params, "n_ctx", 0) or 0)
 
     # 1. Half the context, smaller physical batch. Never below the minimum
     # DevRoom needs to fit its system prompt + tool schemas.
@@ -2370,6 +2477,22 @@ def build_fallback_attempts(
         p1.n_ctx = (halved // 512) * 512 or MIN_CHAT_CONTEXT
     elif not p1.n_ctx:
         p1.n_ctx = MIN_CHAT_CONTEXT
+    # A pre-resolved load plan may already have enabled YaRN for the original
+    # custom context (UI / from_config paths).  When the fallback lowers the
+    # context, bring the automatic YaRN scale down with it (or clear it once
+    # the lowered context fits natively) so the fallback does not keep a stale
+    # scale for the larger context.
+    if (
+        train_ctx > 0
+        and original_ctx > train_ctx
+        and str(getattr(p1, "rope_scaling", "") or "").strip().lower() == "yarn"
+        and bool(getattr(p1, "auto_yarn_context", True))
+    ):
+        if p1.n_ctx > train_ctx:
+            p1.rope_scale = yarn_scale_for_context(p1.n_ctx, train_ctx)
+        else:
+            p1.rope_scaling = ""
+            p1.rope_scale = 0.0
     if p1.n_ubatch and p1.n_ubatch > 256:
         p1.n_ubatch = 256
     if p1.n_batch and p1.n_batch > 512:
@@ -2601,6 +2724,7 @@ def suggested_architecture_params(
     model_path: Path | str | None = None,
     *,
     plan: Optional[_AutoPlan] = None,
+    config=None,
 ) -> dict[str, Any]:
     """Return safe recommended LlamaParams overrides for a detected architecture."""
     profile = architecture_profile(arch, info)
@@ -2622,7 +2746,7 @@ def suggested_architecture_params(
         moe_plan = plan
         if moe_plan is None and model_path is not None:
             try:
-                moe_plan = _build_plan(model_path, hw, info)
+                moe_plan = _build_plan(model_path, hw, info, config=config)
             except Exception:  # noqa: BLE001
                 moe_plan = None
         if moe_plan is not None:

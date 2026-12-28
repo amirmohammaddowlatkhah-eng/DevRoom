@@ -114,12 +114,19 @@ class LlamaClient:
         return {}
 
     # ── server properties ───────────────────────────────────────────────
-    def get_context_size(self, timeout: float = 2.0) -> int:
+    def invalidate_context_size(self) -> None:
+        """Forget the cached /props context size (e.g. after a reload)."""
+        self._context_size_cache = 0
+
+    def get_context_size(self, timeout: float = 2.0, *, refresh: bool = False) -> int:
         """Return the loaded model's real context size from llama-server /props.
 
         Falls back to 0 when the endpoint is unavailable so callers can use
-        configured defaults.
+        configured defaults. Pass refresh=True (or call invalidate_context_size)
+        to query the server again after a model reload/restart.
         """
+        if refresh:
+            self._context_size_cache = 0
         if self._context_size_cache > 0:
             return self._context_size_cache
         try:

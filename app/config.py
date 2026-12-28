@@ -45,6 +45,11 @@ DEFAULTS: dict[str, Any] = {
     "auto_optimize": True,
     "auto_arch_preset": True,
     "auto_pinned_fields": [],       # field names locked against auto-optimize (global, no model selected)
+    # Last resolved runtime context/RoPE values written by the Load Settings UI
+    # so token meter/compaction keep the real effective size when n_ctx is auto.
+    "effective_context_size": None,
+    "effective_rope_scaling": "",
+    "effective_rope_scale": 0.0,
     # ── Model loading: core ──────────────────────────────────────────────
     "n_threads_batch": 0,
     "n_parallel": -1,
@@ -421,7 +426,12 @@ class Config:
     def get_bool(self, key: str, default: bool = False) -> bool:
         val = self._data.get(key, DEFAULTS.get(key, default))
         if isinstance(val, str):
-            return val.lower() == "true"
+            text = val.strip().lower()
+            if text in ("1", "true", "yes", "on", "y"):
+                return True
+            if text in ("0", "false", "no", "off", "n", ""):
+                return False
+            return False
         return bool(val)
 
     # ── setters ──────────────────────────────────────────────────────────
@@ -438,7 +448,18 @@ class Config:
     # ── convenience for AI params ────────────────────────────────────────
     def effective_context_size(self) -> int:
         val = self.get("n_ctx")
-        return int(val) if val else DEFAULT_CONTEXT_SIZE
+        if val:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                pass
+        try:
+            effective = int(self.get("effective_context_size") or 0)
+        except (TypeError, ValueError):
+            effective = 0
+        if effective > 0:
+            return effective
+        return DEFAULT_CONTEXT_SIZE
 
     def effective_gpu_layers(self) -> int:
         val = self.get("n_gpu_layers")

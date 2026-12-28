@@ -24,9 +24,13 @@ from ai.load_plan import resolve_load_plan
 from ai.load_progress import get_load_tracker
 from ai.optimizer import (
     AUTO_HARDWARE_FIELDS,
+    LEARNED_EXTRA_FIELDS,
     LlamaParams,
+    apply_model_preset,
     build_fallback_attempts,
     hardware_tuned_params,
+    learned_auto_params,
+    preset_params_from_params,
     resolve_context_coverage,
     resolve_pinned_fields,
 )
@@ -125,6 +129,7 @@ def _should_retry_load(exc: Exception) -> bool:
     non_retryable = (
         "model file not found",
         "no free port",
+        "configured port",
         "no llama-server binary",
         "unknown argument",
         "invalid argument",
@@ -251,11 +256,20 @@ class LlamaServer:
         except Exception:  # noqa: BLE001
             pinned_names, pinned_values = set(), {}
         try:
-            fresh = hardware_tuned_params(model, hw, info=None)
+            fresh = hardware_tuned_params(model, hw, info=None, config=cfg)
         except Exception:  # noqa: BLE001
             return params
         for name in AUTO_HARDWARE_FIELDS:
             if name in pinned_names:
+                continue
+            if hasattr(params, name):
+                setattr(params, name, getattr(fresh, name))
+        try:
+            learned = learned_auto_params(model, hw)
+        except Exception:  # noqa: BLE001
+            learned = {}
+        for name in LEARNED_EXTRA_FIELDS:
+            if name in pinned_names or name not in learned:
                 continue
             if hasattr(params, name):
                 setattr(params, name, getattr(fresh, name))
@@ -275,6 +289,8 @@ class LlamaServer:
             except (TypeError, ValueError):
                 continue
             setattr(params, name, value)
+        # Full saved settings for this model always win over fresh auto-tuning.
+        apply_model_preset(params, model)
         return params
 
     def start(
@@ -349,6 +365,7 @@ class LlamaServer:
         errors: list[str] = []
         self._fallback_used = False
         self._attempt_count = 0
+        base_kv_offload = bool(getattr(params, "kv_offload", True))
         for idx, (attempt_backend, attempt_params) in enumerate(attempts):
             self._attempt_count = idx + 1
             try:
@@ -382,30 +399,52 @@ class LlamaServer:
 
             # Success: remember these settings for the next load.
             self._fallback_used = idx > 0
+            actual_backend = self._backend or attempt_backend
             if auto_enabled:
                 try:
                     from ai import tune_cache
 
+                    saved_params = {
+                        name: getattr(attempt_params, name)
+                        for name in AUTO_HARDWARE_FIELDS
+                    }
+                    if base_kv_offload and not bool(
+                        getattr(attempt_params, "kv_offload", True)
+                    ):
+                        saved_params["kv_offload"] = False
                     tune_cache.store_successful_tune(
                         model,
                         hw,
-                        attempt_backend.value,
-                        {
-                            name: getattr(attempt_params, name)
-                            for name in AUTO_HARDWARE_FIELDS
-                        },
+                        actual_backend.value,
+                        saved_params,
                         fallback_used=idx > 0,
                         attempt=idx,
                     )
                 except Exception:  # noqa: BLE001
                     logger.debug("Could not save successful tune", exc_info=True)
+            try:
+                from ai import tune_cache
+
+                if tune_cache.has_model_preset(model):
+                    # Keep the per-model saved settings in sync with what
+                    # actually started (including any automatic fallback),
+                    # preserving an auto-port choice as auto.
+                    existing = tune_cache.get_model_preset(model)
+                    snapshot = preset_params_from_params(attempt_params)
+                    if existing and "port" in existing:
+                        # Keep the preset's requested port choice (0 = auto)
+                        # instead of pinning a fallback's temporary free port.
+                        snapshot["port"] = existing.get("port")
+                    tune_cache.store_model_preset(model, snapshot)
+            except Exception:  # noqa: BLE001
+                logger.debug("Could not update model preset", exc_info=True)
             if idx > 0:
                 logger.info(
                     "llama-server started with automatic fallback settings "
                     "(attempt %d/%d, backend=%s)",
                     idx + 1,
                     len(attempts),
-                    attempt_backend.value,
+                    actual_backend.value,
                 )
             return
 
@@ -475,6 +514,8 @@ class LlamaServer:
                 port = params.port
             else:
                 port = _find_free_port(*DEFAULT_PORT_RANGE)
+            # The chosen port is the single --port value in the command.
+            params.port = port
 
             # Normalize defaults used by the CLI builder / health-check.
             if params.n_threads <= 0:
@@ -484,8 +525,6 @@ class LlamaServer:
                     params.n_threads = max(1, hw.cpu_cores - 1)
 
             cmd = [str(exe)] + params.to_cli_args(model)
-            if not (use_configured_port and params.port and params.port > 0):
-                cmd += ["--port", str(port)]
             if not params.host.strip():
                 # Bind on all interfaces so the host can explicitly share its local
                 # model with LAN team members (access is only announced when the
@@ -524,7 +563,11 @@ class LlamaServer:
             self._context_warning = ""
 
             self._wait_until_healthy()
-            self._verify_context(model, params)
+            self._verify_context(model, params, hw=hw)
+            try:
+                tracker.finish(self._port)
+            except Exception:  # noqa: BLE001
+                pass
         except ServerError as exc:
             try:
                 tracker.fail(str(exc))
@@ -575,10 +618,6 @@ class LlamaServer:
                 if r.status_code == 200:
                     pump(flush=True)
                     logger.info("llama-server is healthy on port %s", self._port)
-                    try:
-                        tracker.finish(self._port)
-                    except Exception:  # noqa: BLE001
-                        pass
                     return
             except requests.RequestException:
                 pass
@@ -603,7 +642,7 @@ class LlamaServer:
         self.stop()
         raise ServerError(msg)
 
-    def _verify_context(self, model: Path, params: LlamaParams) -> None:
+    def _verify_context(self, model: Path, params: LlamaParams, hw=None) -> None:
         """Read the real context from /props and flag a UI/request mismatch."""
         self._actual_n_ctx = 0
         self._requested_n_ctx = int(getattr(params, "n_ctx", 0) or 0)
@@ -628,7 +667,7 @@ class LlamaServer:
         self._actual_n_ctx = actual
         expected = 0
         try:
-            plan = resolve_load_plan(params, model)
+            plan = resolve_load_plan(params, model, hw=hw)
             expected = plan.requested_n_ctx if plan.requested_n_ctx > 0 else plan.train_ctx
         except Exception:  # noqa: BLE001
             expected = self._requested_n_ctx

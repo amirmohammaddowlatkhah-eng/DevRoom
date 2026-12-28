@@ -8,6 +8,8 @@ persisted in %APPDATA%/DevRoom/config.json.
 """
 from __future__ import annotations
 
+import html
+import logging
 import os
 import subprocess
 from pathlib import Path
@@ -46,18 +48,23 @@ from ai.hardware import HardwareProfile, refresh_hardware_memory
 from ai.model_library import find_draft_candidates, find_mmproj_candidates
 from ai.optimizer import (
     AUTO_HARDWARE_FIELDS,
+    LEARNED_EXTRA_FIELDS,
     LlamaParams,
     architecture_profile,
     auto_tune_details,
     ensure_context_extrapolation,
     estimate_context_memory,
     hardware_tuned_params,
+    learned_auto_params,
     max_context_for_memory,
+    preset_params_from_params,
     resolve_context_coverage,
     suggested_architecture_params,
     summarize_auto_tune,
     usable_memory_for_context,
 )
+
+logger = logging.getLogger(__name__)
 
 _CACHE_TYPES = ["f16", "f32", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl", "f8_e4m3"]
 
@@ -92,6 +99,7 @@ class ModelLoadSettingsWidget(QWidget):
         self._lock_buttons: dict[str, QToolButton] = {}
         self._pinned: set[str] = set()
         self._suppress_override_write: bool = False
+        self._suppress_preset_toggle: bool = False
         self._last_auto_details = None
         self._build_ui()
         self.load_from_config(config)
@@ -321,6 +329,20 @@ class ModelLoadSettingsWidget(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
 
+        # Clear target banner: always shows which model these settings apply to.
+        self.target_model_label = QLabel("")
+        self.target_model_label.setWordWrap(True)
+        self.target_model_label.setTextFormat(Qt.TextFormat.RichText)
+        self.target_model_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.target_model_label.setStyleSheet(
+            "background-color: #181825; border: 1px solid #313244; border-radius: 6px; "
+            "padding: 8px; color: #cdd6f4; font-size: 12px;"
+        )
+        root.addWidget(self.target_model_label)
+        self._update_target_model_label()
+
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_basic_tab(), "Basic")
         self.tabs.addTab(self._build_offload_tab(), "Offload && Memory")
@@ -361,6 +383,17 @@ class ModelLoadSettingsWidget(QWidget):
         self.bar_preset_btn.clicked.connect(self.apply_architecture_preset)
         self.bar_preset_btn.setEnabled(False)
         bar.addWidget(self.bar_preset_btn)
+
+        bar.addSpacing(8)
+        self.save_model_preset_chk = QCheckBox("Save settings for this model")
+        self.save_model_preset_chk.setToolTip(
+            "Save every load setting on these tabs as the default preset for the "
+            "selected model. Whenever this model is loaded (from the Models tab or "
+            "the Command Palette), these saved settings are used automatically."
+        )
+        self.save_model_preset_chk.setEnabled(False)
+        self.save_model_preset_chk.toggled.connect(self._on_save_preset_toggled)
+        bar.addWidget(self.save_model_preset_chk)
 
         bar.addStretch(1)
 
@@ -2023,6 +2056,7 @@ class ModelLoadSettingsWidget(QWidget):
         except Exception:  # noqa: BLE001
             pass
         self._load_pins_for(self._model_path)
+        self._sync_save_preset_checkbox()
         auto = bool(cfg.get_bool("auto_optimize", True)) if cfg is not None else True
         self.auto_opt_chk.setChecked(auto)
         self._on_auto_opt_toggled(self.auto_opt_chk.isChecked())
@@ -2046,6 +2080,30 @@ class ModelLoadSettingsWidget(QWidget):
         if self._model_path is None:
             data["auto_pinned_fields"] = sorted(self._pinned)
         else:
+            # Per-model pinned values live in the tune cache, not in the global
+            # config. Do not write the widget's override value back into the
+            # shared config key: otherwise editing/locking a context (or using
+            # "Fit context") for one model overwrites the global pin value and
+            # leaks that custom context into other models and palette loads.
+            try:
+                overrides = tune_cache.get_model_overrides(self._model_path) or {}
+            except Exception:  # noqa: BLE001
+                overrides = {}
+            for key in list(overrides.keys()):
+                if key in data:
+                    data.pop(key, None)
+            # A saved per-model preset is likewise private to this model. While
+            # its checkbox is ticked, refresh the snapshot from current widgets;
+            # never leak those values into the shared global config keys.
+            try:
+                if self.save_model_preset_chk.isChecked():
+                    self.save_preset_for_model()
+                preset = tune_cache.get_model_preset(self._model_path) or {}
+            except Exception:  # noqa: BLE001
+                preset = {}
+            for key in list(preset.keys()):
+                if key in data:
+                    data.pop(key, None)
             # Persist the effective runtime context/RoPE values from the single
             # source of truth (resolve_load_plan) so config.json reflects what
             # llama-server will really receive.
@@ -2121,6 +2179,63 @@ class ModelLoadSettingsWidget(QWidget):
             self._refresh_arch_info()
             if self.auto_arch_preset_chk.isChecked():
                 self.apply_architecture_preset()
+
+    # ── per-model saved settings preset ──────────────────────────────────
+    def _sync_save_preset_checkbox(self) -> None:
+        if not hasattr(self, "save_model_preset_chk"):
+            return
+        has_model = self._model_path is not None
+        has_preset = False
+        if has_model:
+            try:
+                has_preset = bool(tune_cache.has_model_preset(self._model_path))
+            except Exception:  # noqa: BLE001
+                has_preset = False
+        self._suppress_preset_toggle = True
+        try:
+            self.save_model_preset_chk.setEnabled(has_model)
+            self.save_model_preset_chk.setChecked(bool(has_preset))
+        finally:
+            self._suppress_preset_toggle = False
+
+    def _on_save_preset_toggled(self, checked: bool) -> None:
+        if getattr(self, "_suppress_preset_toggle", False):
+            return
+        if self._model_path is None:
+            self._sync_save_preset_checkbox()
+            return
+        try:
+            if checked:
+                self.save_preset_for_model()
+            else:
+                tune_cache.clear_model_preset(self._model_path)
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not update model preset", exc_info=True)
+            self._sync_save_preset_checkbox()
+
+    def save_preset_for_model(self) -> bool:
+        """Snapshot every current load setting as this model's saved preset."""
+        if self._model_path is None:
+            return False
+        try:
+            snapshot = preset_params_from_params(self._raw_params())
+            tune_cache.store_model_preset(self._model_path, snapshot)
+            return True
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not save model preset", exc_info=True)
+            return False
+
+    def _apply_saved_preset_to_widgets(self) -> bool:
+        if self._model_path is None:
+            return False
+        try:
+            saved = tune_cache.get_model_preset(self._model_path)
+        except Exception:  # noqa: BLE001
+            saved = {}
+        if not saved:
+            return False
+        self.apply_params_overrides(saved)
+        return True
 
     # ── per-field pins (locks) ───────────────────────────────────────────
     def _on_lock_toggled(self, name: str, checked: bool) -> None:
@@ -2201,6 +2316,7 @@ class ModelLoadSettingsWidget(QWidget):
             self._suppress_override_write = prev
 
     def _load_pins_for(self, model_path: Optional[Path]) -> None:
+        previous_pinned = set(self._pinned)
         self._pinned = set()
         values: dict[str, Any] = {}
         global_pins: set[str] = set()
@@ -2236,6 +2352,25 @@ class ModelLoadSettingsWidget(QWidget):
             for name, value in values.items():
                 if hasattr(self, name):
                     self._set_widget_value(name, value)
+            # A per-model pin from the previously selected model must not leak
+            # its value into the newly selected model (or into the global
+            # config when no model is selected): restore the shared config /
+            # default value for fields that are no longer pinned.
+            defaults = getattr(LlamaParams, "__dataclass_fields__", {})
+            for name in sorted(previous_pinned - self._pinned):
+                if not hasattr(self, name):
+                    continue
+                value = None
+                if self._config is not None:
+                    try:
+                        value = self._config.get(name)
+                    except Exception:  # noqa: BLE001
+                        value = None
+                if value is None:
+                    f = defaults.get(name)
+                    value = f.default if f is not None else None
+                if value is not None:
+                    self._set_widget_value(name, value)
         finally:
             self._suppress_override_write = prev
         self._apply_pin_button_states()
@@ -2249,11 +2384,16 @@ class ModelLoadSettingsWidget(QWidget):
                 tune_cache.clear_model_overrides(self._model_path)
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                tune_cache.clear_model_preset(self._model_path)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             if self._config is not None:
                 self._config.set("auto_pinned_fields", [], save=False)
         except Exception:  # noqa: BLE001
             pass
+        self._sync_save_preset_checkbox()
         self._pinned = set()
         self._apply_pin_button_states()
         self._update_auto_field_enabled()
@@ -2310,7 +2450,9 @@ class ModelLoadSettingsWidget(QWidget):
             except Exception:  # noqa: BLE001
                 pass
         try:
-            details = auto_tune_details(model_path, self._hw, info=info)
+            details = auto_tune_details(
+                model_path, self._hw, info=info, config=self._config
+            )
         except Exception:  # noqa: BLE001
             self.auto_opt_status.setText("")
             self.auto_explain_label.setText("")
@@ -2322,11 +2464,21 @@ class ModelLoadSettingsWidget(QWidget):
             for name in AUTO_HARDWARE_FIELDS
             if hasattr(self, name) and name not in self._pinned
         }
+        try:
+            learned = learned_auto_params(model_path, self._hw)
+        except Exception:  # noqa: BLE001
+            learned = {}
+        for name in LEARNED_EXTRA_FIELDS:
+            if name in learned and name not in self._pinned and hasattr(self, name):
+                overrides[name] = getattr(auto, name)
         self.apply_params_overrides(overrides)
+        saved_preset = self._apply_saved_preset_to_widgets()
         self._last_auto_details = details
         status = details.summary or ""
         if details.source == "learned":
             status += "  ·  using last successful settings"
+        if saved_preset:
+            status += "  ·  using saved settings for this model"
         if self._pinned:
             status += "  ·  locked: " + ", ".join(sorted(self._pinned))
         self.auto_opt_status.setText(status)
@@ -2556,15 +2708,64 @@ class ModelLoadSettingsWidget(QWidget):
         self.arch_info_label.setText("<br>".join(lines))
         self._update_context_status()
 
+    def _update_target_model_label(self) -> None:
+        if self._model_path is None:
+            self.target_model_label.setText(
+                "No model selected — pick a model in the Models tab; these load "
+                "settings apply to the selected model."
+            )
+            return
+        name = html.escape(self._model_path.name)
+        path = html.escape(str(self._model_path))
+        self.target_model_label.setText(
+            f"Configuring load settings for: <b>{name}</b>"
+            f"<br><span style='color:#a6adc8; font-size:11px;'>{path}</span>"
+        )
+
+    def _restore_fields_from_config(self, names) -> None:
+        defaults = getattr(LlamaParams, "__dataclass_fields__", {})
+        prev = self._suppress_override_write
+        self._suppress_override_write = True
+        try:
+            for name in sorted({str(n) for n in names if n}):
+                if not hasattr(self, name):
+                    continue
+                value = None
+                if self._config is not None:
+                    try:
+                        value = self._config.get(name)
+                    except Exception:  # noqa: BLE001
+                        value = None
+                if value is None:
+                    f = defaults.get(name)
+                    value = f.default if f is not None else None
+                if value is not None:
+                    self._set_widget_value(name, value)
+        finally:
+            self._suppress_override_write = prev
+
     def set_model_info(self, model_path: Optional[Path], is_link: bool = False) -> None:
-        self._model_path = Path(model_path) if model_path is not None else None
+        previous_path = self._model_path
+        new_path = Path(model_path) if model_path is not None else None
+        # Values from a previous model's saved preset must not linger in the
+        # widgets when another model (or no model) is selected.
+        if previous_path is not None and previous_path != new_path:
+            try:
+                previous_preset = tune_cache.get_model_preset(previous_path) or {}
+            except Exception:  # noqa: BLE001
+                previous_preset = {}
+            if previous_preset:
+                self._restore_fields_from_config(previous_preset.keys())
+        self._model_path = new_path
         self._model_is_link = bool(is_link)
         self._gguf_info = None
+        self._update_target_model_label()
         if self._model_path is None:
             self._load_pins_for(None)
             self._refresh_arch_info()
             self.auto_explain_label.setText("")
             self.auto_explain_label.hide()
+            self._sync_save_preset_checkbox()
             return
 
         self._gguf_info = inspect_gguf(self._model_path)
@@ -2579,6 +2780,9 @@ class ModelLoadSettingsWidget(QWidget):
         self.apply_auto_for_model(self._model_path)
         if self.auto_arch_preset_chk.isChecked():
             self.apply_architecture_preset()
+        # A saved preset for this model wins over auto-tune and presets.
+        self._apply_saved_preset_to_widgets()
+        self._sync_save_preset_checkbox()
 
     def _sync_mmproj_for_model(self, profile: dict[str, Any]) -> None:
         """Keep the multimodal projector field in sync with the selected model.
@@ -2624,7 +2828,9 @@ class ModelLoadSettingsWidget(QWidget):
         info = self._gguf_info or inspect_gguf(self._model_path)
         self._gguf_info = info
         arch = info.architecture
-        overrides = suggested_architecture_params(arch, info, self._hw, self._model_path)
+        overrides = suggested_architecture_params(
+            arch, info, self._hw, self._model_path, config=self._config
+        )
         profile = architecture_profile(arch, info)
         if profile["is_vision"] and not str(overrides.get("mmproj", "")).strip():
             if not self.mmproj.text().strip():

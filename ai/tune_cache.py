@@ -39,6 +39,7 @@ _CACHE_VERSION = 2
 _MAX_ENTRIES = 128
 _MAX_SUCCESS = 128
 _MAX_OVERRIDES = 256
+_MAX_PRESETS = 256
 
 _FILE_LOCK = threading.RLock()
 
@@ -104,7 +105,13 @@ def _cache_file() -> Path:
 
 
 def _empty() -> dict[str, Any]:
-    return {"version": _CACHE_VERSION, "entries": {}, "success": {}, "overrides": {}}
+    return {
+        "version": _CACHE_VERSION,
+        "entries": {},
+        "success": {},
+        "overrides": {},
+        "presets": {},
+    }
 
 
 def _load() -> dict[str, Any]:
@@ -113,7 +120,7 @@ def _load() -> dict[str, Any]:
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("version") == _CACHE_VERSION:
-                for key in ("entries", "success", "overrides"):
+                for key in ("entries", "success", "overrides", "presets"):
                     if not isinstance(data.get(key), dict):
                         data[key] = {}
                 return data
@@ -141,6 +148,7 @@ def _save(data: dict[str, Any]) -> None:
     _prune(data.get("entries", {}), _MAX_ENTRIES)
     _prune(data.get("success", {}), _MAX_SUCCESS)
     _prune(data.get("overrides", {}), _MAX_OVERRIDES)
+    _prune(data.get("presets", {}), _MAX_PRESETS)
     path = _cache_file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -277,4 +285,52 @@ def clear_model_overrides(model_path: Path | str) -> None:
         key = model_fingerprint(model_path)
         if key in data["overrides"]:
             data["overrides"].pop(key, None)
+            _save(data)
+
+
+# ── per-model saved load-settings presets ────────────────────────────────
+def get_model_preset(model_path: Path | str) -> dict[str, Any]:
+    if not model_path:
+        return {}
+    with _FILE_LOCK:
+        data = _load()
+        key = model_fingerprint(model_path)
+        entry = data.get("presets", {}).get(key)
+        if isinstance(entry, dict) and isinstance(entry.get("params"), dict):
+            return dict(entry["params"])
+    return {}
+
+
+def has_model_preset(model_path: Path | str) -> bool:
+    if not model_path:
+        return False
+    with _FILE_LOCK:
+        data = _load()
+        key = model_fingerprint(model_path)
+        entry = data.get("presets", {}).get(key)
+        return isinstance(entry, dict) and isinstance(entry.get("params"), dict)
+
+
+def store_model_preset(model_path: Path | str, params: dict[str, Any]) -> None:
+    if not model_path or not isinstance(params, dict):
+        return
+    with _FILE_LOCK:
+        data = _load()
+        key = model_fingerprint(model_path)
+        data.setdefault("presets", {})[key] = {
+            "model": _norm_path(model_path),
+            "params": dict(params),
+            "updated": time.time(),
+        }
+        _save(data)
+
+
+def clear_model_preset(model_path: Path | str) -> None:
+    if not model_path:
+        return
+    with _FILE_LOCK:
+        data = _load()
+        key = model_fingerprint(model_path)
+        if key in data.get("presets", {}):
+            data["presets"].pop(key, None)
             _save(data)

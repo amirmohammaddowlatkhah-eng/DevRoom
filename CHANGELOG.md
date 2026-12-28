@@ -12,6 +12,18 @@ Release body, and the updater reads it from there).
 
 _Nothing yet — new features and fixes for the next release go here._
 
+## [0.0.6] - 2026-12-28
+
+### Added
+
+- **Per-model saved load settings**: the Load Settings tab now has a **Save settings for this model** checkbox. Tick it to save the full current load configuration for the selected model and reuse it automatically every time that model is loaded from the Models tab or Command Palette. Presets are isolated per model, updated after a successful fallback load, cleared by **Reset to Auto** or unticking, and never store the API key.
+- **Clearer model context in the UI**: the Models tab now shows a prominent **Your selected model is `<model>`.** banner, and Load Settings displays **Configuring load settings for: `<model>`** so it is always clear which model is being edited.
+
+### Fixed
+
+- **Model loading and context reliability**: an explicit `cpu` backend is honored, the actual backend is persisted after fallback, learned `kv_offload` is reused, fallback uses a single `--port`, configured-port conflicts are not retried with safer settings, context verification completion is tracked correctly, effective context/RoPE values are persisted with tolerant boolean parsing, the client context cache can be refreshed, and fallback half-context attempts recompute or clear the automatic YaRN scale.
+- **Per-model context and settings no longer leak**: editing or pinning the context of one model no longer overwrites the global pinned value, and switching or deselecting models with auto-optimize off restores the shared context/settings instead of carrying another model's custom values into the next load.
+
 ## [0.0.5] - 2026-12-28
 
 ### Added
@@ -83,7 +95,8 @@ First public release of **DevRoom — AI-Native Python IDE**. MADE IN IRAN! · C
 - **Silent auto-update**: DevRoom checks GitHub Releases on startup, downloads the latest installer in the background, verifies its SHA-256 checksum and installs it silently when the app closes (per-user install, no UAC prompt). The release notes are shown once on the first launch of the new version.
 - **Open source**: licensed under GPL-3.0-or-later, free forever — no rebranding, no selling, no closed-source copies (see `NOTICE`).
 
-[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.5...HEAD
+[Unreleased]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/compare/v0.0.6...HEAD
+[0.0.6]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.6
 [0.0.5]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.5
 [0.0.4]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.4
 [0.0.1]: https://github.com/amirmohammaddowlatkhah-eng/DevRoom/releases/tag/v0.0.1

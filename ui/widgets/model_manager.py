@@ -203,6 +203,20 @@ class ModelManagerPanel(QWidget):
         lib_layout.addWidget(hint)
         root.addWidget(lib_box)
 
+        # Prominent selected-model banner (visible on every tab).
+        self.selected_model_label = QLabel("")
+        self.selected_model_label.setWordWrap(True)
+        self.selected_model_label.setTextFormat(Qt.TextFormat.RichText)
+        self.selected_model_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.selected_model_label.setStyleSheet(
+            "background-color: #1e1e2e; border: 1px solid #a6da95; border-radius: 6px; "
+            "padding: 9px; color: #cdd6f4; font-size: 13px;"
+        )
+        self.selected_model_label.setText("Your selected model is: none yet.")
+        root.addWidget(self.selected_model_label)
+
         # ── Inner tabs: Models | Load Settings ──────────────────────────
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_models_tab(), "Models")
@@ -499,8 +513,21 @@ class ModelManagerPanel(QWidget):
             lines.append(extra_html)
         return "<br>".join(lines)
 
+    def _update_selected_model_banner(self, rec: Optional[ModelRecord]) -> None:
+        if rec is None:
+            self.selected_model_label.setText(
+                "Your selected model is: <b>none</b> — select a model from the list."
+            )
+        else:
+            self.selected_model_label.setText(
+                f"Your selected model is <b>{html.escape(rec.name)}</b>. "
+                "<span style='color:#a6adc8;'>The Load Settings tab below is now "
+                "configured for this model.</span>"
+            )
+
     def _on_selection_changed(self) -> None:
         rec = self.selected_record()
+        self._update_selected_model_banner(rec)
         self.detail_label.setText(self._detail_html(rec))
         if not self._busy:
             self.load_progress.setVisible(False)
