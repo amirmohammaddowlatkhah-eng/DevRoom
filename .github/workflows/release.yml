@@ -89,8 +89,11 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP "minisign"
           curl.exe -fsSL -o $zip "https://github.com/jedisct1/minisign/releases/download/$ver/minisign-$ver-win64.zip"
           Expand-Archive -Path $zip -DestinationPath $dest -Force
-          $exe = Get-ChildItem $dest -Recurse -Filter minisign.exe | Select-Object -First 1
-          if (-not $exe) { Write-Error "minisign.exe not found after extract"; exit 1 }
+          # The archive contains both aarch64 and x86_64 binaries; pick x86_64.
+          $exe = Get-ChildItem $dest -Recurse -Filter minisign.exe |
+            Where-Object { $_.FullName -match 'x86_64' } |
+            Select-Object -First 1
+          if (-not $exe) { Write-Error "minisign.exe (x86_64) not found after extract"; exit 1 }
           "MINISIGN_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
           & $exe.FullName -v
 
