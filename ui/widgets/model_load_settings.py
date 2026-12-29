@@ -2240,6 +2240,10 @@ class ModelLoadSettingsWidget(QWidget):
             saved = {}
         if not saved:
             return False
+        # Per-model pins/locks always win over the saved preset.
+        saved = {name: value for name, value in saved.items() if name not in self._pinned}
+        if not saved:
+            return False
         self.apply_params_overrides(saved)
         return True
 

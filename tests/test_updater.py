@@ -66,7 +66,7 @@ def test_version_key_keeps_prerelease_identity():
     assert versioning.version_key("v1.2.3-beta") == "1.2.3-beta"
     assert versioning.version_key("0.0.1") == "0.0.1"
     assert versioning.version_key("junk") == ""
-    assert versioning.version_key("0.0.8-beta") != versioning.version_key("0.0.8")
+    assert versioning.version_key("0.0.9-beta") != versioning.version_key("0.0.9")
 
 
 def test_prerelease_skip_and_snooze_do_not_defer_stable(monkeypatch, tmp_path):
@@ -75,32 +75,32 @@ def test_prerelease_skip_and_snooze_do_not_defer_stable(monkeypatch, tmp_path):
     cfg = config_mod.Config(tmp_path / "config.json")
     monkeypatch.setattr(config_mod, "get_config", lambda: cfg)
 
-    cfg.set("skipped_update_version", "0.0.8-beta", save=False)
-    assert controller.update_deferred_reason("0.0.8-beta") == "skipped"
-    assert controller.update_deferred_reason("v0.0.8-beta") == "skipped"
-    assert controller.update_deferred_reason("0.0.8") == ""
+    cfg.set("skipped_update_version", "0.0.9-beta", save=False)
+    assert controller.update_deferred_reason("0.0.9-beta") == "skipped"
+    assert controller.update_deferred_reason("v0.0.9-beta") == "skipped"
+    assert controller.update_deferred_reason("0.0.9") == ""
 
     cfg.set("skipped_update_version", "", save=False)
-    cfg.set("update_snooze_version", "0.0.8-rc1", save=False)
+    cfg.set("update_snooze_version", "0.0.9-rc1", save=False)
     cfg.set("update_snooze_until", time.time() + 3600, save=False)
-    assert controller.update_deferred_reason("0.0.8-rc1") == "snoozed"
-    assert controller.update_deferred_reason("0.0.8") == ""
-    assert controller.update_deferred_reason("0.0.8-rc2") == ""
+    assert controller.update_deferred_reason("0.0.9-rc1") == "snoozed"
+    assert controller.update_deferred_reason("0.0.9") == ""
+    assert controller.update_deferred_reason("0.0.9-rc2") == ""
 
     # Stable skip configs written by older versions still defer stable releases.
     cfg.set("update_snooze_until", 0.0, save=False)
-    cfg.set("skipped_update_version", "0.0.8", save=False)
-    assert controller.update_deferred_reason("0.0.8") == "skipped"
-    assert controller.update_deferred_reason("0.0.8-beta") == ""
+    cfg.set("skipped_update_version", "0.0.9", save=False)
+    assert controller.update_deferred_reason("0.0.9") == "skipped"
+    assert controller.update_deferred_reason("0.0.9-beta") == ""
 
 
 def test_check_now_preserves_update_staged_during_fetch(monkeypatch, tmp_path):
     monkeypatch.setattr(state_mod, "STATE_FILE", tmp_path / "updater_state.json")
     pending = {
-        "version": "0.0.8",
+        "version": "0.0.9",
         "notes": "notes",
-        "installer": str(tmp_path / "DevRoom-Setup-0.0.8.exe"),
-        "installer_name": "DevRoom-Setup-0.0.8.exe",
+        "installer": str(tmp_path / "DevRoom-Setup-0.0.9.exe"),
+        "installer_name": "DevRoom-Setup-0.0.9.exe",
         "sha256": "a" * 64,
     }
 
@@ -370,3 +370,142 @@ def test_reconcile_clears_stale_pending(monkeypatch, tmp_path):
     st = controller.reconcile_state()
     assert st["pending"] is None
     assert st["whats_new"] is None
+
+
+# ── regression tests for updater edge cases ──────────────────────────────
+def test_version_key_keeps_fourth_component():
+    assert versioning.version_key("v0.0.9.1") == "0.0.9.1"
+    assert versioning.version_key("0.0.9.0") == "0.0.9"
+    assert versioning.version_key("v0.0.9.1-beta") == "0.0.9.1-beta"
+    assert versioning.is_newer("0.0.9.1", "0.0.9") is True
+
+
+def test_beta_channel_picks_highest_version_not_first(monkeypatch):
+    monkeypatch.setattr(checker, "APP_VERSION", "0.0.9")
+    releases = [
+        _release_payload("v0.0.9"),
+        _release_payload("v0.0.10-beta", prerelease=True),
+    ]
+    monkeypatch.setattr(checker, "_session", lambda: _FakeSession(_FakeResponse(200, releases)))
+    res = checker.fetch_latest_release(channel="beta")
+    assert res.status == "update"
+    assert res.release.version == "0.0.10-beta"
+    assert res.release.tag == "v0.0.10-beta"
+
+
+def test_pending_update_respects_skip_and_snooze(monkeypatch, tmp_path):
+    import app.config as config_mod
+
+    monkeypatch.setattr(state_mod, "STATE_FILE", tmp_path / "updater_state.json")
+    monkeypatch.setattr(controller, "APP_VERSION", "0.0.5")
+    installer = tmp_path / "DevRoom-Setup-0.0.9.exe"
+    installer.write_bytes(b"installer")
+    pending = {
+        "version": "0.0.9",
+        "installer": str(installer),
+        "sha256": sha256_file(installer),
+    }
+    state_mod.save_state({"etag": None, "last_check": 0, "pending": pending, "whats_new": None})
+    cfg = config_mod.Config(tmp_path / "config.json")
+    monkeypatch.setattr(config_mod, "get_config", lambda: cfg)
+    assert controller.pending_update() is not None
+
+    cfg.set("skipped_update_version", "0.0.9")
+    assert controller.pending_update() is None
+    assert controller.apply_pending_update_on_exit() is False
+
+    cfg.set("skipped_update_version", "")
+    cfg.set("update_snooze_version", "0.0.9")
+    cfg.set("update_snooze_until", time.time() + 3600)
+    assert controller.pending_update() is None
+
+    cfg.set("update_snooze_until", 0.0)
+    assert controller.pending_update() is not None
+
+
+def test_whats_new_distinguishes_prerelease_from_final(monkeypatch, tmp_path):
+    import app.config as config_mod
+    from app.updater import whats_new
+
+    monkeypatch.setattr(state_mod, "STATE_FILE", tmp_path / "updater_state.json")
+    cfg = config_mod.Config(tmp_path / "config.json")
+    monkeypatch.setattr(config_mod, "get_config", lambda: cfg)
+    state_mod.save_state(
+        {
+            "etag": None,
+            "last_check": 0,
+            "pending": None,
+            "whats_new": {"version": "0.0.9-beta", "notes": "beta notes", "page_url": ""},
+        }
+    )
+    monkeypatch.setattr(whats_new, "APP_VERSION", "0.0.9-beta")
+    info = whats_new.get_pending_whats_new()
+    assert info and info["notes"] == "beta notes"
+    whats_new.mark_whats_new_seen(info["version"])
+    assert cfg.get("whats_new_seen_version") == "0.0.9-beta"
+    assert whats_new.get_pending_whats_new() is None
+
+    state_mod.save_state(
+        {
+            "etag": None,
+            "last_check": 0,
+            "pending": None,
+            "whats_new": {"version": "0.0.9", "notes": "final notes", "page_url": ""},
+        }
+    )
+    monkeypatch.setattr(whats_new, "APP_VERSION", "0.0.9")
+    info = whats_new.get_pending_whats_new()
+    assert info and info["notes"] == "final notes"
+
+
+def test_mark_whats_new_seen_does_not_clear_pending_concurrently(monkeypatch, tmp_path):
+    import app.config as config_mod
+    from app.updater import whats_new
+
+    monkeypatch.setattr(state_mod, "STATE_FILE", tmp_path / "updater_state.json")
+    cfg = config_mod.Config(tmp_path / "config.json")
+    monkeypatch.setattr(config_mod, "get_config", lambda: cfg)
+    pending = {"version": "0.0.9", "installer": str(tmp_path / "x.exe")}
+    state_mod.save_state(
+        {
+            "etag": None,
+            "last_check": 0,
+            "pending": pending,
+            "whats_new": {"version": "0.0.9", "notes": "n"},
+        }
+    )
+    whats_new.mark_whats_new_seen("0.0.9")
+    st = state_mod.load_state()
+    assert st["whats_new"] is None
+    assert st["pending"] == pending
+
+
+def test_changelog_and_delta_keep_prerelease_identity(monkeypatch, tmp_path):
+    from app.updater import delta
+
+    monkeypatch.setattr(
+        changelog_mod,
+        "changelog_text",
+        lambda: "## [0.0.9-beta]\nBeta notes\n## [0.0.9]\nFinal notes\n",
+    )
+    assert "Beta notes" in changelog_mod.changelog_for_version("0.0.9-beta")
+    final = changelog_mod.changelog_for_version("0.0.9")
+    assert "Final notes" in final and "Beta notes" not in final
+
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    (old / "a.txt").write_text("old", encoding="utf-8")
+    (new / "a.txt").write_text("new", encoding="utf-8")
+    patch = tmp_path / "delta.zip"
+    delta.create_delta_patch(old, new, patch, from_version="0.0.8", to_version="0.0.9-beta")
+    assert delta.read_delta_manifest(patch)["to_version"] == "0.0.9-beta"
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "a.txt").write_text("old", encoding="utf-8")
+    with pytest.raises(ValueError, match="targets v0.0.9-beta"):
+        delta.apply_delta_patch(target, patch, expected_to_version="0.0.9")
+    assert (target / "a.txt").read_text(encoding="utf-8") == "old"
+    applied = delta.apply_delta_patch(target, patch, expected_to_version="0.0.9-beta")
+    assert applied["applied"] is True

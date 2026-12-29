@@ -2842,10 +2842,11 @@ class MainWindow(QMainWindow):
         if not editor:
             return
         path, _ = QFileDialog.getSaveFileName(self, "Save As", str(editor.file_path))
-        if path:
-            editor.save_as(Path(path))
+        if path and editor.save_as(Path(path)):
             self._update_tab_title(editor)
             self._sync_context()
+        elif path:
+            QMessageBox.warning(self, "Save As", "Could not save the file to the selected location.")
 
     def _on_undo(self) -> None:
         editor = self._current_editor()
@@ -2864,7 +2865,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Run", "Please save the file first.")
             return
         if editor.is_modified:
-            editor.save()
+            if not editor.save():
+                QMessageBox.warning(
+                    self,
+                    "Run",
+                    "Could not save the current file; not running possibly stale code.",
+                )
+                return
             self._update_tab_title(editor)
         get_context().clear_errors()
         self.terminal.run_python(editor.file_path)
@@ -2955,9 +2962,8 @@ class MainWindow(QMainWindow):
             self._update_tab_title(editor)
             self._sync_context()
             self.ai_panel.status_label.setText("")
-            self.ai_panel._add_bubble(
-                "assistant",
-                f"AI Debug Report for {editor.file_path.name}:\n\n{summary}",
+            self.ai_panel.add_assistant_message(
+                f"AI Debug Report for {editor.file_path.name}:\n\n{summary}"
             )
             if looks_incomplete:
                 ans = QMessageBox.question(
@@ -3115,6 +3121,12 @@ class MainWindow(QMainWindow):
 
         dlg = ModelManagerDialog(self)
         dlg.exec()
+        # Accepting the dialog persists backend settings (external server URL
+        # or clearing it); apply them to the running AI client immediately.
+        try:
+            self._apply_ai_backend_config()
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not apply model server settings from Model Manager")
 
     def _on_open_model_hub(self) -> None:
         from ui.widgets.pro_tools import ModelHubDialog

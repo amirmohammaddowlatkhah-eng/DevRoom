@@ -46,6 +46,45 @@ from ui.common.icons import make_icon, set_icon, set_label_icon, set_tab_icon
 from ui.team.lobby_panel import LobbyPanel
 
 
+_ORPHAN_THREADS: list[QThread] = []
+
+
+def _retire_thread(worker: QThread) -> None:
+    """Detach and delete a worker only after it has really stopped."""
+    try:
+        worker.setParent(None)
+    except RuntimeError:
+        return
+    _ORPHAN_THREADS.append(worker)
+
+    def _cleanup() -> None:
+        try:
+            _ORPHAN_THREADS.remove(worker)
+        except ValueError:
+            pass
+        worker.deleteLater()
+
+    worker.finished.connect(_cleanup)
+    if worker.isFinished():
+        _cleanup()
+
+
+def _stop_thread(worker: Optional[QThread], timeout_ms: int = 0) -> None:
+    """Wait briefly for a worker then retire it safely if still running."""
+    if worker is None:
+        return
+    try:
+        if worker.isRunning():
+            if timeout_ms > 0:
+                worker.wait(timeout_ms)
+            if worker.isRunning():
+                _retire_thread(worker)
+                return
+        worker.deleteLater()
+    except RuntimeError:
+        pass
+
+
 class _LanScanWorker(QThread):
     """Scans the LAN for active DevRoom Team hosts in a background thread."""
 
@@ -119,6 +158,7 @@ class HostJoinDialog(QDialog):
         self._join_worker: Optional[_JoinWorker] = None
         self._host_color: str = ""
         self._join_color: str = ""
+        self._closed = False
 
         self.setWindowTitle("DevRoom Team — Host / Join LAN Session")
         self.setMinimumSize(700, 620)
@@ -403,6 +443,10 @@ class HostJoinDialog(QDialog):
                 self.disconnect_btn.setEnabled(False)
             self.gen_invite_btn.setEnabled(False)
             self.require_approval_check.setEnabled(True)
+        if mode != TeamConnectionMode.HOSTING:
+            # An invite code belongs to one hosting session; clear it once the
+            # session is stopped/ended so stale codes are not shown as active.
+            self.invite_display.clear()
         self.require_approval_check.blockSignals(False)
 
         for m in self._manager.state.members():
@@ -427,6 +471,7 @@ class HostJoinDialog(QDialog):
 
     def _on_start_hosting(self) -> None:
         bind_ip = str(self.adapter_combo.currentData() or "0.0.0.0")
+        self.invite_display.clear()
         try:
             sess = self._manager.start_hosting(
                 session_name=self.host_session_name.text(),
@@ -467,6 +512,8 @@ class HostJoinDialog(QDialog):
         self._scan_worker.start()
 
     def _on_scan_done(self, hosts: list[DiscoveredHost]) -> None:
+        if self._closed:
+            return
         self.scan_btn.setEnabled(True)
         self.scan_btn.setText("Scan LAN")
         if not hosts:
@@ -503,6 +550,8 @@ class HostJoinDialog(QDialog):
         self._test_worker.start()
 
     def _on_test_finished(self, ok: bool, msg: str) -> None:
+        if self._closed:
+            return
         self.test_conn_btn.setEnabled(True)
         if ok:
             QMessageBox.information(self, "Connection Test Passed", msg)
@@ -561,6 +610,12 @@ class HostJoinDialog(QDialog):
         self.status_lbl.setText("Waiting for host approval…")
         self.session_changed.emit()
 
+    def _reset_join_controls(self) -> None:
+        self.join_btn.setEnabled(True)
+        self.test_conn_btn.setEnabled(True)
+        self.join_btn.setText("Join Session")
+        self._set_join_status("")
+
     def _finish_join_worker(self) -> None:
         worker = self._join_worker
         self._join_worker = None
@@ -568,12 +623,12 @@ class HostJoinDialog(QDialog):
             try:
                 worker.wait(500)
             except RuntimeError:
-                pass
-            worker.deleteLater()
-        self.join_btn.setEnabled(True)
-        self.test_conn_btn.setEnabled(True)
-        self.join_btn.setText("Join Session")
-        self._set_join_status("")
+                worker = None
+            if worker is not None and worker.isRunning():
+                _retire_thread(worker)
+            elif worker is not None:
+                worker.deleteLater()
+        self._reset_join_controls()
 
     def _on_join_joined(self, sess) -> None:
         if self._join_worker is None:
@@ -601,35 +656,65 @@ class HostJoinDialog(QDialog):
         worker = self._join_worker
         if worker is None:
             return
+        self._join_worker = None
         if worker.isRunning():
             try:
                 self._manager.shutdown_session()
             except Exception:  # noqa: BLE001
                 pass
-            worker.wait(6500)
-        self._join_worker = None
-        try:
-            worker.deleteLater()
-        except RuntimeError:
-            pass
+            try:
+                worker.wait(6500)
+            except RuntimeError:
+                pass
+        if worker.isRunning():
+            _retire_thread(worker)
+        else:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+        self._reset_join_controls()
+
+    def _shutdown_workers(self) -> None:
+        self._closed = True
+        self._cancel_pending_join()
+        for attr in ("_scan_worker", "_test_worker"):
+            worker = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if worker is not None:
+                for sig_name in ("scan_done", "result_ready"):
+                    sig = getattr(worker, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except (RuntimeError, TypeError):
+                            pass
+                _stop_thread(worker, 4000)
+        lobby = getattr(self, "lobby_panel", None)
+        if lobby is not None:
+            try:
+                lobby.detach()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _on_disconnect(self) -> None:
         self._cancel_pending_join()
         self._manager.shutdown_session()
+        self.invite_display.clear()
         self._set_join_status("")
         self._refresh_session_status()
         self.session_changed.emit()
 
     def accept(self) -> None:  # noqa: D401 - Qt override
-        self._cancel_pending_join()
+        self._shutdown_workers()
         super().accept()
 
     def reject(self) -> None:  # noqa: D401 - Qt override
-        self._cancel_pending_join()
+        self._shutdown_workers()
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        self._cancel_pending_join()
+        self._shutdown_workers()
         super().closeEvent(event)
 
     def _open_windows_network_settings(self) -> None:

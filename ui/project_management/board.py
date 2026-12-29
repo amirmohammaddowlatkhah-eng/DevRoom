@@ -589,6 +589,8 @@ class KanbanBoard(QWidget):
         self._store = store
         self._project_id = ""
         self.columns: dict[str, TaskColumn] = {}
+        self._visible_ids: dict[str, list[str]] = {}
+        self._full_ids: dict[str, list[str]] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -611,7 +613,7 @@ class KanbanBoard(QWidget):
         layout.setSpacing(12)
         for status in TASK_STATUSES:
             column = TaskColumn(status)
-            column.task_dropped.connect(self.task_dropped)
+            column.task_dropped.connect(self._on_column_task_dropped)
             column.add_task_requested.connect(self.add_task_requested)
             column.edit_requested.connect(self.edit_requested)
             column.delete_requested.connect(self.delete_requested)
@@ -638,9 +640,11 @@ class KanbanBoard(QWidget):
         self._project_id = project_id or ""
         for status in TASK_STATUSES:
             column = self.columns[status]
+            full_tasks: list[Task] = []
             if not self._project_id or (hide_done and status == "done"):
                 tasks: list[Task] = []
             else:
+                full_tasks = self._store.tasks_for_status(self._project_id, status)
                 tasks = self._store.tasks_for_status(
                     self._project_id,
                     status,
@@ -648,7 +652,25 @@ class KanbanBoard(QWidget):
                     assignee=assignee,
                     search=search,
                 )
+            self._full_ids[status] = [t.id for t in full_tasks]
+            self._visible_ids[status] = [t.id for t in tasks]
             column.set_tasks(tasks, accent_color=accent_color)
+
+    def _on_column_task_dropped(self, task_id: str, status: str, visible_index: int) -> None:
+        """Translate a drop index among filtered cards to the full column order."""
+        full = [tid for tid in self._full_ids.get(status, []) if tid != task_id]
+        visible = [tid for tid in self._visible_ids.get(status, []) if tid != task_id]
+        if visible_index <= 0:
+            index = 0
+        elif visible_index >= len(visible):
+            index = len(full)
+        else:
+            anchor = visible[visible_index]
+            try:
+                index = full.index(anchor)
+            except ValueError:
+                index = len(full)
+        self.task_dropped.emit(task_id, status, index)
 
     def column(self, status: str) -> TaskColumn:
         return self.columns[status]

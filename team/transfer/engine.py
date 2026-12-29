@@ -15,6 +15,7 @@ import base64
 import hashlib
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -135,19 +136,28 @@ class FileTransferEngine:
             return None
 
         src = Path(file_path)
-        if not src.exists() or not src.is_file():
+        if not src.exists():
+            return None
+        if not src.is_file() and not src.is_dir():
             return None
 
         # If directory was passed, package into a temporary zip in AppData without touching source
         actual_src = src
         display_name = src.name
+        bundle_tmp: Optional[Path] = None
         if src.is_dir():
-            zip_tmp = RECEIVED_COPIES_DIR / f"bundle_{uuid.uuid4().hex[:8]}_{src.name}.zip"
-            with zipfile.ZipFile(zip_tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for p in src.rglob("*"):
-                    if p.is_file():
-                        zf.write(p, arcname=str(p.relative_to(src)))
+            RECEIVED_COPIES_DIR.mkdir(parents=True, exist_ok=True)
+            zip_tmp = RECEIVED_COPIES_DIR / f"bundle_{uuid.uuid4().hex[:12]}.zip"
+            try:
+                with zipfile.ZipFile(zip_tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for p in src.rglob("*"):
+                        if p.is_file():
+                            zf.write(p, arcname=str(p.relative_to(src)))
+            except Exception:
+                zip_tmp.unlink(missing_ok=True)
+                raise
             actual_src = zip_tmp
+            bundle_tmp = zip_tmp
             display_name = f"{src.name}.zip"
 
         total_bytes = actual_src.stat().st_size
@@ -196,7 +206,7 @@ class FileTransferEngine:
 
         t = threading.Thread(
             target=self._send_worker,
-            args=(job, actual_src, rel_subpath, prof.display_name if prof else sender_id),
+            args=(job, actual_src, rel_subpath, prof.display_name if prof else sender_id, bundle_tmp),
             name=f"DevRoom-Transfer-{tid[:8]}",
             daemon=True,
         )
@@ -244,12 +254,39 @@ class FileTransferEngine:
         src_path: Path,
         rel_subpath: str,
         sender_name: str,
+        bundle_tmp: Optional[Path] = None,
     ) -> None:
         tid = job.transfer_id
         pause_ev = self._pause_flags[tid]
         cancel_ev = self._cancel_flags[tid]
         sess = self._manager.state.session
         sid = sess.session_id if sess else ""
+        try:
+            self._run_send(job, src_path, rel_subpath, sender_name, tid, pause_ev, cancel_ev, sid)
+        finally:
+            if bundle_tmp is not None:
+                try:
+                    bundle_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _run_send(
+        self,
+        job: TransferJob,
+        src_path: Path,
+        rel_subpath: str,
+        sender_name: str,
+        tid: str,
+        pause_ev: threading.Event,
+        cancel_ev: threading.Event,
+        sid: str,
+    ) -> None:
+        if cancel_ev.is_set():
+            with self._lock:
+                job.status = "cancelled"
+                job.updated_at = time.time()
+            self._notify_updated(tid)
+            return
 
         meta_env = create_message(
             MessageType.FILE_TRANSFER_META,
@@ -269,9 +306,16 @@ class FileTransferEngine:
         self._dispatch_envelope(meta_env, job.target_member_id)
 
         with self._lock:
-            job.status = "transferring"
-            job.updated_at = time.time()
+            cancelled = job.status == "cancelled" or cancel_ev.is_set()
+            if cancelled:
+                job.status = "cancelled"
+                job.updated_at = time.time()
+            else:
+                job.status = "transferring"
+                job.updated_at = time.time()
         self._notify_updated(tid)
+        if cancelled:
+            return
 
         try:
             with src_path.open("rb") as f:
@@ -317,6 +361,13 @@ class FileTransferEngine:
                         job.transferred_bytes = sent_total
                         job.updated_at = time.time()
                     self._notify_updated(tid)
+
+            if cancel_ev.is_set():
+                with self._lock:
+                    job.status = "cancelled"
+                    job.updated_at = time.time()
+                self._notify_updated(tid)
+                return
 
             done_env = create_message(
                 MessageType.FILE_TRANSFER_COMPLETE,
@@ -368,19 +419,45 @@ class FileTransferEngine:
         elif env.msg_type == MessageType.FILE_TRANSFER_COMPLETE.value:
             self._handle_incoming_complete(env, p)
 
+    @staticmethod
+    def _safe_token(value: str, *, fallback: str = "transfer") -> str:
+        """Reduce a wire-supplied identifier to a safe single filename component."""
+        cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "")).strip("._")
+        return cleaned[:80] or fallback
+
+    @classmethod
+    def _safe_filename(cls, value: object) -> str:
+        raw = str(value or "").replace("\\", "/").rsplit("/", 1)[-1]
+        cleaned = cls._safe_token(raw, fallback="")
+        if not cleaned:
+            return "received.bin"
+        return cleaned[:180]
+
     def _handle_incoming_meta(self, env: MessageEnvelope, p: dict) -> None:
         tid = str(p.get("transfer_id") or "")
-        filename = Path(str(p.get("filename") or "received.bin")).name
-        total_bytes = int(p.get("total_bytes") or 0)
+        if not tid:
+            return
+        filename = self._safe_filename(p.get("filename"))
+        try:
+            total_bytes = max(0, int(p.get("total_bytes") or 0))
+        except (TypeError, ValueError):
+            total_bytes = 0
         sha256 = str(p.get("sha256") or "")
         raw_mode = str(p.get("mode") or TransferMode.COPY.value)
         mode = TransferMode.WORKSPACE if raw_mode == TransferMode.WORKSPACE.value else TransferMode.COPY
 
-        if mode == TransferMode.COPY and not self._manager.can_local(Action.RECEIVE_FILE):
+        if not self._manager.can_local(Action.RECEIVE_FILE):
             return
 
-        part_path = RECEIVED_COPIES_DIR / f"{tid}_{filename}.part"
+        RECEIVED_COPIES_DIR.mkdir(parents=True, exist_ok=True)
+        part_path = RECEIVED_COPIES_DIR / f"{self._safe_token(tid)}_{filename}.part"
         with self._lock:
+            old_writer = self._incoming_writers.pop(tid, None)
+            if old_writer is not None:
+                try:
+                    old_writer.close()  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    pass
             self._incoming_buffers[tid] = part_path
             self._incoming_writers[tid] = part_path.open("wb")
             self._jobs[tid] = TransferJob(
@@ -407,15 +484,35 @@ class FileTransferEngine:
         except Exception:  # noqa: BLE001
             return
 
+        failed = False
+        part_path: Optional[Path] = None
         with self._lock:
             writer = self._incoming_writers.get(tid)
             job = self._jobs.get(tid)
-            if not writer or not job:
+            if not writer or not job or job.status != "transferring":
                 return
-            writer.write(raw_bytes)
-            job.transferred_bytes += len(raw_bytes)
-            job.updated_at = time.time()
-
+            if job.total_bytes > 0 and job.transferred_bytes + len(raw_bytes) > job.total_bytes:
+                # Never let a peer push more bytes than it announced for this transfer.
+                self._incoming_writers.pop(tid, None)
+                part_path = self._incoming_buffers.pop(tid, None)
+                job.status = "failed"
+                job.error = "Transfer exceeded its announced size."
+                job.updated_at = time.time()
+                failed = True
+            else:
+                writer.write(raw_bytes)
+                job.transferred_bytes += len(raw_bytes)
+                job.updated_at = time.time()
+        if failed:
+            try:
+                writer.close()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+            if part_path is not None:
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self._notify_updated(tid)
 
     def _handle_incoming_complete(self, env: MessageEnvelope, p: dict) -> None:
@@ -436,15 +533,29 @@ class FileTransferEngine:
         if not job or not part_path or not part_path.exists():
             return
 
+        expected_hash = expected_hash or job.sha256
         actual_hash = compute_file_sha256(part_path)
-        if expected_hash and actual_hash != expected_hash:
+        if expected_hash and actual_hash.lower() != expected_hash.strip().lower():
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             with self._lock:
                 job.status = "failed"
                 job.error = "SHA-256 hash mismatch after transfer."
+                job.updated_at = time.time()
             self._notify_updated(tid)
             return
 
-        final_dest = self._finalize_destination(job, part_path)
+        try:
+            final_dest = self._finalize_destination(job, part_path)
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                job.status = "failed"
+                job.error = str(exc)
+                job.updated_at = time.time()
+            self._notify_updated(tid)
+            return
         with self._lock:
             job.dest_path = str(final_dest)
             job.status = "completed"
@@ -489,23 +600,33 @@ class FileTransferEngine:
                     if self._on_overwrite_prompt:
                         allow_overwrite = bool(self._on_overwrite_prompt(target, TransferMode.WORKSPACE))
                     if not allow_overwrite:
-                        target = ws.root / f"team_{job.filename}"
+                        target = self._unique_target(ws.root, f"team_{job.filename}")
                     else:
                         backup_file(target)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(part_path), str(target))
                 return target
 
-        # Default safe Copy mode destination
-        copy_target = RECEIVED_COPIES_DIR / job.filename
-        if copy_target.exists():
-            stem = copy_target.stem
-            suffix = copy_target.suffix
-            stamp = int(time.time())
-            copy_target = RECEIVED_COPIES_DIR / f"{stem}_{stamp}{suffix}"
-
+        # Default safe Copy mode destination (never overwrite an existing received file)
+        RECEIVED_COPIES_DIR.mkdir(parents=True, exist_ok=True)
+        copy_target = self._unique_target(RECEIVED_COPIES_DIR, job.filename)
         shutil.move(str(part_path), str(copy_target))
         return copy_target
+
+    @staticmethod
+    def _unique_target(directory: Path, filename: str) -> Path:
+        """Return a non-existing path inside *directory* derived from *filename*."""
+        candidate = directory / filename
+        if not candidate.exists():
+            return candidate
+        stem = candidate.stem
+        suffix = candidate.suffix
+        index = 1
+        while True:
+            alternative = directory / f"{stem}_{index}{suffix}"
+            if not alternative.exists():
+                return alternative
+            index += 1
 
     def save_copy_to(self, transfer_id: str, dest_file: str | Path) -> bool:
         job = self.get_job(transfer_id)

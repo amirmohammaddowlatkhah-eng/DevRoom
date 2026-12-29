@@ -1167,6 +1167,7 @@ class LlamaParams:
         # Auto-optimize overrides the hardware-tuned fields when enabled, and
         # the architecture preset applies model-specific defaults on top.
         # Per-field locks (pins) exempt individual fields from both.
+        pinned_names: set[str] = set()
         if config is not None and model_path is not None and hw is not None:
             auto_hw = params.auto_optimize_enabled(config)
             pinned_names, pinned_values = resolve_pinned_fields(config, model_path)
@@ -1245,8 +1246,9 @@ class LlamaParams:
                 setattr(params, name, value)
         if model_path is not None:
             # A full settings snapshot explicitly saved for this model is the
-            # final source of truth (used by panel, palette and direct loads).
-            apply_model_preset(params, model_path)
+            # final source of truth (used by panel, palette and direct loads),
+            # except for fields the user explicitly locked for this model.
+            apply_model_preset(params, model_path, skip=pinned_names)
             # Single source of truth for effective context/RoPE resolution.
             try:
                 from ai.load_plan import resolve_load_plan
@@ -2123,12 +2125,19 @@ def preset_params_from_params(params: "LlamaParams") -> dict[str, Any]:
     return data
 
 
-def apply_model_preset(params: "LlamaParams", model_path: Path | str | None) -> bool:
+def apply_model_preset(
+    params: "LlamaParams",
+    model_path: Path | str | None,
+    *,
+    skip: set[str] | None = None,
+) -> bool:
     """Overlay a saved per-model settings preset onto ``params``.
 
     Returns True when a preset existed and at least one field was applied.
+    Fields in ``skip`` (per-model pins/locks) are left untouched.
     Secret fields (``api_key``) are never stored in or loaded from presets.
     """
+    skipped = set(skip or ())
     if model_path is None:
         return False
     try:
@@ -2141,7 +2150,7 @@ def apply_model_preset(params: "LlamaParams", model_path: Path | str | None) -> 
         return False
     applied = False
     for name, value in saved.items():
-        if name in _PRESET_SKIP_FIELDS or not hasattr(params, name):
+        if name in _PRESET_SKIP_FIELDS or name in skipped or not hasattr(params, name):
             continue
         try:
             default = getattr(params, name)

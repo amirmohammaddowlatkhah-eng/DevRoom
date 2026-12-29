@@ -8,7 +8,7 @@ import re
 from typing import Optional
 
 from app.constants import PROJECT_ROOT
-from app.updater.versioning import normalize_version
+from app.updater.versioning import version_key
 
 log = logging.getLogger("devroom.updater")
 
@@ -33,7 +33,7 @@ def changelog_text() -> str:
 
 def changelog_for_version(version: str) -> str:
     """Extract the markdown section for ``version`` from CHANGELOG.md."""
-    wanted = normalize_version(version) or str(version).strip().lstrip("vV")
+    wanted = version_key(version) or str(version).strip().lstrip("vV")
     text = changelog_text()
     if not text or not wanted:
         return ""
@@ -46,7 +46,7 @@ def changelog_for_version(version: str) -> str:
             if inside:
                 break
             match = heading.match(line)
-            if match and normalize_version(match.group(1)) == wanted:
+            if match and version_key(match.group(1)) == wanted:
                 inside = True
                 continue
             continue

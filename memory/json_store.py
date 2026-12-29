@@ -79,7 +79,24 @@ class JsonMemoryStore(MemoryStore):
         return CONVERSATIONS_DIR / f"{conv_id}.json"
 
     def list_conversations(self) -> list[str]:
-        return [p.stem for p in sorted(CONVERSATIONS_DIR.glob("*.json"))]
+        """Return conversation ids ordered oldest-first by last update time.
+
+        UUID filenames sort randomly, which made the history dropdown order
+        arbitrary; the UI reverses this list to show the newest chat first.
+        """
+        try:
+            paths = list(CONVERSATIONS_DIR.glob("*.json"))
+        except OSError:
+            return []
+        keyed: list[tuple[float, str, str]] = []
+        for p in paths:
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            keyed.append((mtime, p.stem, p.stem))
+        keyed.sort(key=lambda item: (item[0], item[1]))
+        return [stem for _mtime, _tie, stem in keyed]
 
     def load_conversation(self, conv_id: str) -> Optional[dict]:
         p = self._conv_path(conv_id)

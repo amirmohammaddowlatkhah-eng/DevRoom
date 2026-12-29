@@ -573,3 +573,100 @@ def test_llama_client_context_cache_can_refresh(monkeypatch):
     client.invalidate_context_size()
     assert client.get_context_size() == 8192
     assert len(calls) == 3
+
+
+def test_effective_context_prefers_resolved_model_value(tmp_path):
+    from app.config import Config
+
+    cfg = Config(tmp_path / "config.json")
+    cfg.update({"n_ctx": 4096}, save=False)
+    assert cfg.effective_context_size() == 4096
+    # A per-model pin/preset resolves a different effective context while the
+    # global n_ctx fallback stays unchanged.
+    cfg.update({"effective_context_size": 8192}, save=False)
+    assert cfg.effective_context_size() == 8192
+    # Changing global n_ctx invalidates the stale effective value.
+    cfg.update({"n_ctx": 2048}, save=False)
+    assert cfg.effective_context_size() == 2048
+    cfg.set("effective_context_size", 16384, save=False)
+    cfg.set("n_ctx", 1024, save=False)
+    assert cfg.effective_context_size() == 1024
+
+
+def test_apply_model_preset_does_not_overwrite_pinned_fields(monkeypatch):
+    from ai import tune_cache
+    from ai.optimizer import LlamaParams, apply_model_preset
+
+    monkeypatch.setattr(
+        tune_cache,
+        "get_model_preset",
+        lambda _model: {"n_ctx": 8192, "n_threads": 3, "n_batch": 128},
+    )
+    params = LlamaParams(n_ctx=2048, n_threads=8, n_batch=512)
+    applied = apply_model_preset(params, "model.gguf", skip={"n_ctx"})
+    assert applied is True
+    assert params.n_ctx == 2048  # pinned value wins
+    assert params.n_threads == 3 and params.n_batch == 128
+
+
+def test_widget_saved_preset_respects_per_model_lock(tmp_path, monkeypatch):
+    from ai import tune_cache
+    from app.config import Config
+    from PySide6.QtWidgets import QApplication
+    import ui.widgets.model_load_settings as mls
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(tune_cache, "CACHE_FILE", tmp_path / "tune.json")
+    monkeypatch.setattr(mls, "refresh_hardware_memory", lambda *a, **k: None)
+    model = _write_gguf(tmp_path / "locked.gguf", context_length=1024)
+    cfg = Config(tmp_path / "config.json")
+    cfg.update({"auto_optimize": True, "auto_arch_preset": False}, save=False)
+    widget = mls.ModelLoadSettingsWidget(cfg, _fake_hw())
+    widget.set_model_info(model)
+    widget._lock_buttons["n_ctx"].setChecked(True)
+    widget.n_ctx.setValue(8192)
+    tune_cache.store_model_preset(model, {"n_ctx": 2048, "n_threads": 2})
+    assert widget._apply_saved_preset_to_widgets() is True
+    assert widget.n_ctx.value() == 8192
+    assert widget.n_threads.value() == 2
+
+
+def test_llama_client_props_uses_server_root_with_v1_suffix(monkeypatch):
+    from ai import client as client_mod
+    from ai.client import LlamaClient
+
+    calls: list[str] = []
+
+    class _Resp:
+        def __init__(self, status, payload):
+            self.status_code = status
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, headers=None, timeout=None):
+        calls.append(url)
+        if url.endswith("/v1/props"):
+            return _Resp(404, {})
+        return _Resp(200, {"default_generation_settings": {"n_ctx": 4096}})
+
+    monkeypatch.setattr(client_mod.requests, "get", _fake_get)
+    client = LlamaClient("http://127.0.0.1:1234/v1")
+    assert client.get_context_size() == 4096
+    assert calls == ["http://127.0.0.1:1234/props"]
+
+
+def test_runtime_invalid_argument_log_still_allows_fallback():
+    from ai import server_manager as sm
+
+    runtime = sm.ServerError(
+        "llama-server exited early:\n"
+        "ggml_vulkan: Device memory allocation of size 123 failed.\n"
+        "CUDA error: invalid argument\n"
+        "failed to parse tensor metadata"
+    )
+    assert sm._should_retry_load(runtime) is True
+    arg_error = sm.ServerError("server exited:\nerror: invalid argument: --foo\n")
+    assert sm._should_retry_load(arg_error) is False
+    assert sm._should_retry_load(sm.ServerError("error: unknown argument: --bar")) is False

@@ -39,7 +39,7 @@ def version_key(text: object) -> str:
     """Return a release identity that keeps the pre-release tag.
 
     ``normalize_version`` intentionally drops pre-release tags for display and
-    installer naming, but ``0.0.8-beta`` and ``0.0.8`` are different releases.
+    installer naming, but ``0.0.9-beta`` and ``0.0.9`` are different releases.
     Keys stored in config (skip/snooze) and compared in updater state use this
     helper so skipping a pre-release does not also skip its final release.
     """
@@ -48,6 +48,8 @@ def version_key(text: object) -> str:
         return ""
     numbers, prerelease = parsed
     base = ".".join(str(n) for n in numbers[:3])
+    if numbers[3]:
+        base = f"{base}.{numbers[3]}"
     return f"{base}-{prerelease}" if prerelease else base
 
 

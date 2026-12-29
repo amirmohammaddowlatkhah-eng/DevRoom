@@ -171,6 +171,67 @@ def test_checkpoint_undo_restores_deleted_directory_and_multiple_turns(tmp_path,
     assert (folder / "sub" / "b.py").read_text(encoding="utf-8") == "B=2"
 
 
+def test_checkpoint_undo_move_into_existing_dir_and_rewrites(tmp_path, monkeypatch):
+    from agent import checkpoints
+    from core import file_ops
+
+    _isolate_checkpoints(tmp_path, monkeypatch)
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "src.txt").write_text("src", encoding="utf-8")
+    dest = project / "dest"
+    dest.mkdir()
+    (project / "old.txt").write_text("old", encoding="utf-8")
+    (dest / "old.txt").write_text("dest old", encoding="utf-8")
+    (project / "a.txt").write_text("new a", encoding="utf-8")
+    (project / "b.txt").write_text("old b", encoding="utf-8")
+    (project / "folder").mkdir()
+    (project / "folder" / "f.txt").write_text("folder", encoding="utf-8")
+
+    checkpoints.begin_turn(project, "moves and copies")
+    try:
+        # Moving into a folder keeps undo pointing at the actual final path.
+        file_ops.move_path(project / "src.txt", dest)
+        # Rewriting an existing file on move and copy is fully undoable.
+        file_ops.move_path(project / "old.txt", dest / "old.txt")
+        file_ops.copy_path(project / "a.txt", project / "b.txt")
+        # Copying over an existing directory snapshots/restores the whole dir.
+        (project / "folder" / "f.txt").write_text("changed", encoding="utf-8")
+        file_ops.copy_path(project / "a.txt", project / "folder" / "f.txt")
+    finally:
+        checkpoints.end_turn()
+
+    assert (dest / "src.txt").read_text(encoding="utf-8") == "src"
+    assert (dest / "old.txt").read_text(encoding="utf-8") == "old"
+    assert (project / "b.txt").read_text(encoding="utf-8") == "new a"
+    assert (project / "folder" / "f.txt").read_text(encoding="utf-8") == "new a"
+
+    result = checkpoints.undo_last_turn(project)
+    assert result["ok"] is True
+    assert not (dest / "src.txt").exists()
+    assert (project / "src.txt").read_text(encoding="utf-8") == "src"
+    assert (project / "old.txt").read_text(encoding="utf-8") == "old"
+    assert (dest / "old.txt").read_text(encoding="utf-8") == "dest old"
+    assert (project / "b.txt").read_text(encoding="utf-8") == "old b"
+    # The original destination directory was overwritten by copy -> restored by journal.
+    assert (project / "folder" / "f.txt").exists()
+
+
+def test_backup_file_keeps_multiple_edits_within_same_second(tmp_path, monkeypatch):
+    from core import file_ops
+
+    monkeypatch.setattr(file_ops, "BACKUPS_DIR", tmp_path / "backups")
+    monkeypatch.setattr(file_ops, "_last_prune_ts", 0.0)
+    target = tmp_path / "doc.txt"
+    target.write_text("v1", encoding="utf-8")
+    b1 = file_ops.backup_file(target)
+    target.write_text("v2", encoding="utf-8")
+    b2 = file_ops.backup_file(target)
+    assert b1 is not None and b2 is not None and b1 != b2
+    assert b1.is_file() and b2.is_file()
+    assert {b1.read_text(encoding="utf-8"), b2.read_text(encoding="utf-8")} == {"v1", "v2"}
+
+
 def test_checkpoint_discard_and_no_active_recorder(tmp_path, monkeypatch):
     from agent import checkpoints
 

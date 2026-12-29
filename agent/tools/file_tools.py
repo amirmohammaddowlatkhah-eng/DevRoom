@@ -10,7 +10,6 @@ import difflib
 import hashlib
 import logging
 import re
-import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -26,6 +25,7 @@ from agent.tools.scope import (
     resolve_project_path,
 )
 from core.file_ops import (
+    copy_path as _copy_path,
     create_file as _create_file,
     delete_file as _delete_file,
     list_dir as _list_dir,
@@ -324,10 +324,18 @@ def _tool_move_path(src: str, dst: str) -> dict:
     try:
         s = resolve_project_path(src, must_exist=True)
         d = resolve_project_path(dst)
-        if s == d:
+        if d.exists() and d.is_dir():
+            # Moving into an existing folder puts the item inside it.
+            d = d / s.name
+        if s.resolve() == d.resolve():
             return {"ok": False, "error": "Source and destination are the same path."}
         if d == require_project_root():
             return {"ok": False, "error": "Destination cannot be the project root itself."}
+        if d.exists():
+            return {
+                "ok": False,
+                "error": f"Destination already exists: {d} (refusing to overwrite on move).",
+            }
         if s.is_dir():
             try:
                 d.relative_to(s)
@@ -362,7 +370,7 @@ def _tool_copy_path(src: str, dst: str, overwrite: bool = False) -> dict:
     try:
         s = resolve_project_path(src, must_exist=True)
         d = resolve_project_path(dst)
-        if s == d:
+        if s.resolve() == d.resolve():
             return {"ok": False, "error": "Source and destination are the same path."}
         if d.exists() and not overwrite:
             return {"ok": False, "error": f"Destination already exists: {d} (pass overwrite=true)"}
@@ -372,14 +380,16 @@ def _tool_copy_path(src: str, dst: str, overwrite: bool = False) -> dict:
                 return {"ok": False, "error": "Cannot copy a directory inside itself."}
             except ValueError:
                 pass
+            if d.exists() and not d.is_dir():
+                return {"ok": False, "error": f"Destination is a file: {d}"}
             d.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(s, d, dirs_exist_ok=bool(overwrite))
+            _copy_path(s, d)
             kind = "directory"
         else:
             if d.exists() and d.is_dir():
                 return {"ok": False, "error": f"Destination is a directory: {d}"}
             d.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(s, d)
+            _copy_path(s, d)
             kind = "file"
         return {
             "ok": True,
@@ -489,6 +499,11 @@ def _tool_replace_in_files(
             rx = re.compile(pattern if regex else re.escape(pattern), flags)
         except re.error as exc:
             return {"ok": False, "error": f"Invalid regex: {exc}"}
+        if regex:
+            try:
+                rx.sub(replacement, "")  # validate the template before touching files
+            except re.error as exc:
+                return {"ok": False, "error": f"Invalid replacement: {exc}"}
         try:
             limit = max(1, min(int(max_files), 1000))
         except (TypeError, ValueError):
@@ -508,14 +523,21 @@ def _tool_replace_in_files(
             except (OSError, UnicodeDecodeError):
                 continue
             scanned += 1
-            updated, count = rx.subn(replacement, text)
+            if regex:
+                updated, count = rx.subn(replacement, text)
+            else:
+                # Literal mode: backslashes in the replacement (e.g. C:\new) must stay literal.
+                updated, count = rx.subn(lambda _match: replacement, text)
             if count == 0 or updated == text:
                 continue
             rel = relative_project_path(p, root=root)
             changed.append({"path": rel, "replacements": count})
             total_replacements += count
             if not dry_run:
-                _write_file(p, updated)
+                # We decoded raw bytes (keeping CRLF); normalize before the
+                # text-mode writer, otherwise Windows writes "\r\r\n".
+                normalized = updated.replace("\r\n", "\n").replace("\r", "\n")
+                _write_file(p, normalized)
             if len(changed) >= limit:
                 break
         return {

@@ -168,6 +168,7 @@ class ProgrammingKeyboard(QWidget):
         self._mod_buttons: dict[str, QPushButton] = {}
         self._shiftable: list[tuple[QPushButton, _KeySpec]] = []
         self._repeat_spec: Optional[_KeySpec] = None
+        self._repeat_modifiers: Optional[tuple[bool, bool, bool]] = None
 
         self._repeat_delay_timer = QTimer(self)
         self._repeat_delay_timer.setSingleShot(True)
@@ -418,7 +419,13 @@ class ProgrammingKeyboard(QWidget):
         app.sendEvent(target, QKeyEvent(QEvent.Type.KeyPress, key, mods, text))
         app.sendEvent(target, QKeyEvent(QEvent.Type.KeyRelease, key, mods, text))
 
-    def _dispatch(self, spec: _KeySpec) -> None:
+    def _dispatch(
+        self,
+        spec: _KeySpec,
+        *,
+        modifiers: Optional[tuple[bool, bool, bool]] = None,
+        reset: bool = True,
+    ) -> None:
         if spec.action == "modifier":
             self._toggle_modifier(spec.modifier)
             return
@@ -428,7 +435,10 @@ class ProgrammingKeyboard(QWidget):
             return
         self._ensure_focus(target)
 
-        ctrl, alt, shift = self._ctrl, self._alt, self._shift
+        if modifiers is not None:
+            ctrl, alt, shift = modifiers
+        else:
+            ctrl, alt, shift = self._ctrl, self._alt, self._shift
         mods = Qt.KeyboardModifier.NoModifier
         if ctrl:
             mods |= Qt.KeyboardModifier.ControlModifier
@@ -459,12 +469,16 @@ class ProgrammingKeyboard(QWidget):
         else:
             self._send_key(target, spec.key, mods, spec.value)
 
-        self._reset_modifiers()
+        if reset:
+            self._reset_modifiers()
 
     # ── press-and-hold repeat ───────────────────────────────────────────
     def _on_repeat_pressed(self, spec: _KeySpec) -> None:
         self._repeat_spec = spec
-        self._dispatch(spec)
+        # Capture modifiers for the whole repeat sequence so holding
+        # Shift+Right extends the selection on every tick, not just the first.
+        self._repeat_modifiers = (self._ctrl, self._alt, self._shift)
+        self._dispatch(spec, reset=False)
         self._repeat_delay_timer.start()
 
     def _start_repeat(self) -> None:
@@ -473,7 +487,11 @@ class ProgrammingKeyboard(QWidget):
 
     def _repeat_tick(self) -> None:
         if self._repeat_spec is not None:
-            self._dispatch(self._repeat_spec)
+            self._dispatch(
+                self._repeat_spec,
+                modifiers=self._repeat_modifiers,
+                reset=False,
+            )
         else:
             self._repeat_timer.stop()
 
@@ -484,6 +502,8 @@ class ProgrammingKeyboard(QWidget):
         self._repeat_delay_timer.stop()
         self._repeat_timer.stop()
         self._repeat_spec = None
+        self._repeat_modifiers = None
+        self._reset_modifiers()
 
     def prepare_hide(self) -> None:
         self.stop_repeat()

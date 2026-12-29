@@ -443,28 +443,37 @@ class Config:
     # ── setters ──────────────────────────────────────────────────────────
     def set(self, key: str, value: Any, *, save: bool = True) -> None:
         self._data[key] = value
+        if key == "n_ctx":
+            # A new global n_ctx makes a previously resolved per-model
+            # effective context stale.
+            self._data["effective_context_size"] = None
         if save:
             self.save()
 
     def update(self, values: dict[str, Any], *, save: bool = True) -> None:
         self._data.update(values)
+        if "n_ctx" in values and "effective_context_size" not in values:
+            self._data["effective_context_size"] = None
         if save:
             self.save()
 
     # ── convenience for AI params ────────────────────────────────────────
     def effective_context_size(self) -> int:
-        val = self.get("n_ctx")
-        if val:
-            try:
-                return int(val)
-            except (TypeError, ValueError):
-                pass
+        # The persisted effective value is resolved for the active model
+        # (which may use a per-model pin/preset), so it wins over the shared
+        # global n_ctx fallback.
         try:
             effective = int(self.get("effective_context_size") or 0)
         except (TypeError, ValueError):
             effective = 0
         if effective > 0:
             return effective
+        val = self.get("n_ctx")
+        if val:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                pass
         return DEFAULT_CONTEXT_SIZE
 
     def effective_gpu_layers(self) -> int:

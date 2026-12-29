@@ -35,6 +35,7 @@ MAX_OUTPUT = 16_000        # cap output size fed back to the model
 _QUOTED_ABS_RE = re.compile(r'"([A-Za-z]:[\\/][^"]*|\\\\[^"]+)"')
 _PLAIN_ABS_RE = re.compile(r'(?<![A-Za-z0-9_."])([A-Za-z]:[\\/][^\s"&|<>]*|\\\\[^\s"&|<>]+)')
 _PARENT_REF_RE = re.compile(r'(?:^|[\s"\'=;(])\.\.(?:[\\/]|\s|$)')
+_ENV_REF_RE = re.compile(r"%([^%\s]+)%")
 
 
 def _default_cwd() -> Optional[str]:
@@ -76,6 +77,19 @@ def _outside_command_reference(command: str, root: Path) -> Optional[str]:
     """Best-effort guard against obvious absolute/parent path escapes in CMD."""
     if _PARENT_REF_RE.search(command or ""):
         return "parent-directory reference ('..')"
+    # cmd.exe expands %NAME% after this check, so inspect expansions that look
+    # like filesystem paths and reject ones outside the project root.
+    for env_match in _ENV_REF_RE.finditer(command or ""):
+        value = os.environ.get(env_match.group(1), "")
+        if not value:
+            continue
+        if "\\" not in value and "/" not in value and ":" not in value:
+            continue
+        try:
+            if not is_path_within(value, root):
+                return env_match.group(0)
+        except (OSError, ValueError):
+            return env_match.group(0)
     candidates: list[str] = []
     candidates.extend(m.group(1) for m in _QUOTED_ABS_RE.finditer(command or ""))
     candidates.extend(m.group(1) for m in _PLAIN_ABS_RE.finditer(command or ""))

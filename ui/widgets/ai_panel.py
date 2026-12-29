@@ -58,7 +58,7 @@ from ui.common.icons import (
 
 logger = logging.getLogger(__name__)
 
-_CODE_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"```([A-Za-z0-9_+.\-]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
 
 # ── theme tokens ─────────────────────────────────────────────────────────
 # Style strings in this module are templates: addresses like ``{bg}`` or
@@ -1652,12 +1652,26 @@ class AIPanel(QWidget):
             self.history_combo.setCurrentIndex(idx)
         self.history_combo.blockSignals(False)
 
+    def _worker_running(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
+
+    def _from_stale_worker(self) -> bool:
+        """Ignore signals from an older worker after a new turn replaced it."""
+        sender = self.sender()
+        return sender is not None and sender is not self._worker
+
     def _on_history_selected(self, index: int) -> None:
+        if self._worker_running():
+            # Switching conversations mid-turn would route the reply into the
+            # wrong history; restore the combo to the active conversation.
+            self._reload_history_combo()
+            return
         cid = self.history_combo.itemData(index)
         if not cid or cid == self._conv_id:
             return
         data = self._store.load_conversation(cid)
         if not data:
+            self._reload_history_combo()
             return
         self._conv_id = cid
         self._messages = list(data.get("messages", []))
@@ -1687,6 +1701,8 @@ class AIPanel(QWidget):
         self._sync_token_usage_estimate()
 
     def _on_new_chat(self) -> None:
+        if self._worker_running():
+            return
         delete_session_checkpoint(self._conv_id)
         self._messages.clear()
         self._attached_files.clear()
@@ -1706,6 +1722,8 @@ class AIPanel(QWidget):
         self._sync_token_usage_estimate()
 
     def _on_delete_chat(self) -> None:
+        if self._worker_running():
+            return
         delete_session_checkpoint(self._conv_id)
         self._store.delete_conversation(self._conv_id)
         self._on_new_chat()
@@ -1896,17 +1914,32 @@ class AIPanel(QWidget):
         self.context_label.setText(text)
         self.context_label.setToolTip(text)
 
+    def _update_send_enabled(self, *, force: bool = False) -> None:
+        running = False if force else self._worker_running()
+        self.send_btn.setEnabled(
+            bool(self._model_active and self._client is not None and not running)
+        )
+
     def set_model_active(self, active: bool, name: str) -> None:
         self._model_active = active
         self._model_name = name
         self.model_label.setText(f"● {name}" if active else "No model")
         _set_style(self.model_label, self._model_label_style(active))
-        self.send_btn.setEnabled(active)
         if not active:
             self._client = None
+            # Usage from the unloaded model must not linger on the meter.
+            self._token_usage = {}
+        self._update_send_enabled()
+        try:
+            self._refresh_token_meter()
+        except Exception:  # noqa: BLE001
+            pass
 
     def set_client(self, client) -> None:
         self._client = client
+        # Usage/context from the previous backend is stale after a switch.
+        self._token_usage = {}
+        self._update_send_enabled()
         try:
             self._refresh_token_meter()
         except Exception:  # noqa: BLE001
@@ -1939,12 +1972,19 @@ class AIPanel(QWidget):
         self.model_label.setText(f"● {text}" if active else "No model")
         color = ACCENT if using_host and active else (SUCCESS if active else MUTED)
         _set_style(self.model_label, self._model_label_style(active, color))
-        self.send_btn.setEnabled(bool(active and self._client))
         if not active:
             self._client = None
+            self._token_usage = {}
+        self._update_send_enabled()
+        try:
+            self._refresh_token_meter()
+        except Exception:  # noqa: BLE001
+            pass
 
     def set_client_enabled(self, enabled: bool) -> None:
-        self.send_btn.setEnabled(bool(enabled and self._model_active and self._client is not None))
+        self.send_btn.setEnabled(
+            bool(enabled and self._model_active and self._client is not None)
+        )
 
     def _on_mode_changed(self) -> None:
         self._config.set("ai_editor_mode", self.mode_combo.currentData())
@@ -1988,6 +2028,8 @@ class AIPanel(QWidget):
             row.deleteLater()
 
     def _on_status_updated(self, text: str) -> None:
+        if self._from_stale_worker():
+            return
         self.status_label.setText(text)
         if "Compacting..." in (text or ""):
             self._show_compacting(True)
@@ -2005,6 +2047,17 @@ class AIPanel(QWidget):
         bubble.open_created_file.connect(self.file_open_requested.emit)
         self._insert_chat_widget(bubble)
 
+    def add_assistant_message(self, text: str, *, persist: bool = True) -> None:
+        """Append a programmatic assistant message (e.g. AI Debug report)."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        self._messages.append({"role": "assistant", "content": clean})
+        self._add_bubble("assistant", clean)
+        self._sync_token_usage_estimate()
+        if persist:
+            self._persist_conversation()
+
     def _add_tool_timeline(self) -> None:
         if self._live_tools_widget is None:
             self._live_tools_widget = ToolTimelineWidget([])
@@ -2016,8 +2069,11 @@ class AIPanel(QWidget):
             sb.setValue(sb.maximum())
 
     # ── Shell approval prompt ────────────────────────────────────────────
-    def _on_shell_approval_requested(self, request) -> None:
+    def _on_shell_approval_requested(self, request, worker=None) -> None:
         """Ask Allow once / Allow always for this command / Deny."""
+        if worker is None:
+            sender = self.sender()
+            worker = sender if sender is not None else self._worker
         choice = "deny"
         try:
             data = request if isinstance(request, dict) else {}
@@ -2051,13 +2107,12 @@ class AIPanel(QWidget):
             logger.exception("Shell approval prompt failed")
             choice = "deny"
         finally:
-            worker = self._worker
             if worker is not None:
                 worker.provide_shell_approval(choice)
 
     # ── Tool events ──────────────────────────────────────────────────────
     def _on_tool_event(self, event) -> None:
-        if not isinstance(event, dict):
+        if self._from_stale_worker() or not isinstance(event, dict):
             return
         self._add_tool_timeline()
         if self._live_tools_widget is not None:
@@ -2116,14 +2171,11 @@ class AIPanel(QWidget):
         live = self._live_context_window()
         if live > 0:
             return live
-        stored = self._usage_int((self._token_usage or {}).get("context_window"))
-        if stored > 0:
-            return stored
         return self._config_context_window()
 
     def _on_usage_updated(self, info) -> None:
         """Receive real (or estimated) token usage from the agent loop."""
-        if not isinstance(info, dict):
+        if self._from_stale_worker() or not isinstance(info, dict):
             return
         self._token_usage = dict(info)
         self._refresh_token_meter()
@@ -2223,6 +2275,8 @@ class AIPanel(QWidget):
 
     def _on_context_reset(self, info) -> None:
         """Store the latest internal checkpoint for this turn (hidden from UI)."""
+        if self._from_stale_worker():
+            return
         if isinstance(info, dict):
             checkpoint = str(info.get("checkpoint") or "").strip()
             if checkpoint:
@@ -2237,6 +2291,8 @@ class AIPanel(QWidget):
 
     # ── Send / Continue / Stop ───────────────────────────────────────────
     def _on_continue(self) -> None:
+        if self._worker_running():
+            return
         if not self._model_active or not self._client:
             return
         self.continue_bar.hide()
@@ -2246,6 +2302,8 @@ class AIPanel(QWidget):
         self._on_send()
 
     def _on_send(self) -> None:
+        if self._worker_running():
+            return
         text = self.input_box.toPlainText().strip()
         if not text:
             return
@@ -2306,7 +2364,10 @@ class AIPanel(QWidget):
         self._worker.status_updated.connect(self._on_status_updated)
         self._worker.cmd_status_changed.connect(self._on_cmd_status)
         self._worker.tool_event.connect(self._on_tool_event)
-        self._worker.shell_approval_requested.connect(self._on_shell_approval_requested)
+        worker = self._worker
+        worker.shell_approval_requested.connect(
+            lambda req, w=worker: self._on_shell_approval_requested(req, w)
+        )
         self._worker.context_reset.connect(self._on_context_reset)
         self._worker.usage_updated.connect(self._on_usage_updated)
         self._worker.response_ready.connect(self._on_response_ready)
@@ -2331,6 +2392,8 @@ class AIPanel(QWidget):
 
     def _on_cmd_status(self, active: bool, command: str) -> None:
         """Live indicator: is the CMD tool in use right now?"""
+        if self._from_stale_worker():
+            return
         self._apply_cmd_status_style(active)
         if active:
             cmd = " ".join((command or "").split())
@@ -2347,6 +2410,8 @@ class AIPanel(QWidget):
             self._worker.cancel()
 
     def _on_response_ready(self, reply: str) -> None:
+        if self._from_stale_worker():
+            return
         truncated = TRUNCATION_MARKER in reply
         clean_reply = reply.replace(TRUNCATION_MARKER, "").strip()
 
@@ -2380,6 +2445,8 @@ class AIPanel(QWidget):
             self.continue_bar.hide()
 
     def _on_failed(self, err: str) -> None:
+        if self._from_stale_worker():
+            return
         self._live_tools_widget = None
         self._live_tool_events = []
         self._show_compacting(False)
@@ -2393,8 +2460,8 @@ class AIPanel(QWidget):
         self._restore_buttons()
 
     def _restore_buttons(self) -> None:
-        self.send_btn.setEnabled(self._model_active)
         self.stop_btn.setEnabled(False)
+        self._update_send_enabled(force=True)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.input_box and event.type() == event.Type.KeyPress:

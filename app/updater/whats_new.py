@@ -14,8 +14,8 @@ import logging
 from typing import Any, Optional
 
 from app.updater.changelog import changelog_for_version
-from app.updater.state import load_state, save_state
-from app.updater.versioning import normalize_version
+from app.updater.state import load_state, update_state
+from app.updater.versioning import version_key
 from app.version import APP_NAME, APP_VERSION, GITHUB_RELEASES_PAGE, TAGLINE
 
 log = logging.getLogger("devroom.updater")
@@ -23,7 +23,7 @@ log = logging.getLogger("devroom.updater")
 
 def get_pending_whats_new() -> Optional[dict[str, str]]:
     """Notes that must be shown once for the currently running version."""
-    current = normalize_version(APP_VERSION)
+    current = version_key(APP_VERSION)
     seen_raw: Any = None
     try:
         from app.config import get_config
@@ -31,12 +31,12 @@ def get_pending_whats_new() -> Optional[dict[str, str]]:
         seen_raw = get_config().get("whats_new_seen_version")
     except Exception:  # noqa: BLE001
         pass
-    seen = normalize_version(seen_raw) if seen_raw else ""
+    seen = version_key(seen_raw) if seen_raw else ""
 
     state = load_state()
     whats_new = state.get("whats_new")
     if isinstance(whats_new, dict):
-        version = normalize_version(whats_new.get("version"))
+        version = version_key(whats_new.get("version"))
         notes = str(whats_new.get("notes") or "").strip()
         if version == current and notes and seen != current:
             return {
@@ -59,22 +59,20 @@ def mark_whats_new_seen(version: str) -> None:
     try:
         from app.config import get_config
 
-        get_config().set("whats_new_seen_version", normalize_version(version))
+        get_config().set("whats_new_seen_version", version_key(version))
     except Exception:  # noqa: BLE001
         log.debug("Could not store whats_new_seen_version", exc_info=True)
     try:
-        state = load_state()
-        state["whats_new"] = None
-        save_state(state)
+        update_state(lambda state: state.__setitem__("whats_new", None))
     except Exception:  # noqa: BLE001
         pass
 
 
 def notes_for_current_version() -> str:
     """Changelog text for the running version (release notes preferred)."""
-    current = normalize_version(APP_VERSION)
+    current = version_key(APP_VERSION)
     whats_new = load_state().get("whats_new")
-    if isinstance(whats_new, dict) and normalize_version(whats_new.get("version")) == current:
+    if isinstance(whats_new, dict) and version_key(whats_new.get("version")) == current:
         notes = str(whats_new.get("notes") or "").strip()
         if notes:
             return notes

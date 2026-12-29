@@ -2247,7 +2247,10 @@ class EditorWidget(QPlainTextEdit):
     ) -> None:
         self._pending_debug_code = fixed_code
         self._on_debug_anim_done = on_complete
-        if not self._scan_timer.isActive():
+        # A failed debug (fixed_code is None) must end the scan immediately;
+        # otherwise the timer would loop forever and leave the editor read-only.
+        if fixed_code is None or not self._scan_timer.isActive():
+            self._scan_timer.stop()
             self._apply_debug_result()
 
     def _advance_scan_line(self) -> None:
@@ -2662,8 +2665,14 @@ class EditorWidget(QPlainTextEdit):
             return False
 
     def save_as(self, new_path: Path) -> bool:
+        old_path = self.file_path
+        was_untitled = self._untitled
         self.file_path = new_path
-        return self.save()
+        if self.save():
+            return True
+        self.file_path = old_path
+        self._untitled = was_untitled
+        return False
 
     def _on_text_changed(self) -> None:
         self._mod_timer.start()

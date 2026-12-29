@@ -62,18 +62,32 @@ class LobbyPanel(QWidget):
         self._rows_widget: Optional[QWidget] = None
         self._rows_layout: Optional[QVBoxLayout] = None
         self._show_hint = show_hint
+        self._detached = False
 
         self._build_ui()
         self._bus_refresh_signal.connect(self.refresh, Qt.ConnectionType.QueuedConnection)
-        for topic in (
+        self._topics = (
             "team.lobby.updated",
             "team.state_changed",
             "team.member.joined",
             "team.member.left",
             "team.member.banned",
-        ):
+        )
+        for topic in self._topics:
             get_bus().subscribe(topic, self._on_bus_event)
         self.refresh()
+
+    def detach(self) -> None:
+        """Unsubscribe from global team events (prevents leaks when closed)."""
+        if self._detached:
+            return
+        self._detached = True
+        try:
+            bus = get_bus()
+            for topic in self._topics:
+                bus.unsubscribe(topic, self._on_bus_event)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ── UI construction ──────────────────────────────────────────────────
     def _build_ui(self) -> None:
@@ -346,3 +360,20 @@ class LobbyDialog(QDialog):
         enabled = not self._manager.require_approval
         self._manager.set_require_approval(enabled)
         self.panel.refresh()
+
+    def _detach(self) -> None:
+        panel = getattr(self, "panel", None)
+        if panel is not None:
+            panel.detach()
+
+    def accept(self) -> None:  # noqa: D401 - Qt override
+        self._detach()
+        super().accept()
+
+    def reject(self) -> None:  # noqa: D401 - Qt override
+        self._detach()
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._detach()
+        super().closeEvent(event)

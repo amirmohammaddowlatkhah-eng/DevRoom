@@ -81,13 +81,15 @@ class TurnRecorder:
 
     def record_update(self, path: Path | str) -> None:
         p = Path(path).resolve()
-        if not p.exists() or not p.is_file():
+        if not p.exists():
             return
+        is_dir = p.is_dir()
         try:
             self.changes.append({
                 "kind": "update",
                 "path": str(p),
-                "snapshot": self._next_snapshot(p),
+                "snapshot": self._next_snapshot(p, is_dir=is_dir),
+                "is_dir": is_dir,
             })
             self._save()
         except OSError:
@@ -188,7 +190,12 @@ def _apply_reverse(turn_dir: Path, manifest: dict[str, Any]) -> tuple[int, list[
         try:
             if kind == "update" and snapshot:
                 src = turn_dir / str(snapshot)
-                if src.is_file():
+                if src.is_dir():
+                    if path.exists():
+                        shutil.rmtree(path, ignore_errors=True)
+                    shutil.copytree(src, path)
+                    restored += 1
+                elif src.is_file():
                     path.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, path)
                     restored += 1
@@ -210,9 +217,11 @@ def _apply_reverse(turn_dir: Path, manifest: dict[str, Any]) -> tuple[int, list[
                     restored += 1
             elif kind == "moved":
                 dst = Path(str(change.get("dst") or ""))
-                if dst.exists():
+                if dst.exists() and dst != path:
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    if path.exists():
+                    if path.is_dir() and not path.is_symlink():
+                        shutil.rmtree(path)
+                    elif path.exists():
                         path.unlink()
                     shutil.move(str(dst), str(path))
                     restored += 1

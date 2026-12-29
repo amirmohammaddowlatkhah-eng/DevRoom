@@ -521,8 +521,8 @@ class SettingsDialog(QDialog):
             "• Whitelist only — only whitelisted or previously allowed commands run; "
             "everything else is denied without prompting.\n"
             "• Deny all — no shell command is allowed.\n"
-            "Decisions and 'Allow always' per-project entries are logged/kept under "
-            ".devroom in the project."
+            "Decisions are logged in the agent audit log; 'Allow always' per-project entries "
+            "are kept in DevRoom's user-data folder (not inside the project)."
         )
         form.addRow("Shell execution:", self.shell_execution_mode)
 
@@ -581,7 +581,8 @@ class SettingsDialog(QDialog):
             "(or are denied outright in Whitelist only / Deny all modes).\n"
             "The Agent permissions policy still applies: Safe = read-only, Trusted (default) = "
             "read/edit/shell, Full = everything. Shell approvals and decisions are logged in "
-            "the agent audit log; 'Allow always' entries are saved in .devroom/shell_allowlist.json."
+            "the agent audit log; 'Allow always' entries are saved in DevRoom's user-data "
+            "folder under shell_allowlists (outside the project, so the agent cannot edit them)."
         )
         self.cmd_status_note.setWordWrap(True)
         self.cmd_status_note.setStyleSheet("color: #a6e3a1; font-size: 11px;")

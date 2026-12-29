@@ -38,8 +38,8 @@ from app.updater.downloader import (
 )
 from app.updater.installer import restart_candidates, spawn_apply_update, updates_dir
 from app.updater.minisign import MinisignError
-from app.updater.state import load_state, save_state, update_state
-from app.updater.versioning import is_newer, normalize_version, parse_version, version_key
+from app.updater.state import load_state, update_state
+from app.updater.versioning import is_newer, normalize_version, version_key
 from app.version import (
     APP_VERSION,
     CHECKSUMS_ASSET_NAME,
@@ -100,24 +100,27 @@ def updates_enabled() -> bool:
 
 # ── state transitions ────────────────────────────────────────────────────
 def _same_version(a: object, b: object) -> bool:
-    pa, pb = parse_version(a), parse_version(b)
-    if pa is None or pb is None:
-        return False
-    return pa[0] == pb[0] and pa[1] == pb[1]
+    ka, kb = version_key(a), version_key(b)
+    return bool(ka) and ka == kb
 
 
 def reconcile_state() -> dict[str, Any]:
     """Promote an applied update to "what's new" and drop stale pending data."""
-    state = load_state()
-    changed = False
-    pending = state.get("pending")
-    if isinstance(pending, dict):
+    stale_installer: Optional[Path] = None
+
+    def _reconcile(state: dict[str, Any]) -> None:
+        nonlocal stale_installer
+        pending = state.get("pending")
+        if not isinstance(pending, dict):
+            return
+        changed = False
         version = pending.get("version")
         installer = pending.get("installer")
-        if _same_version(version, APP_VERSION):
+        same = _same_version(version, APP_VERSION)
+        if same:
             # The update we staged is the version now running: remember notes.
             state["whats_new"] = {
-                "version": normalize_version(APP_VERSION),
+                "version": version_key(APP_VERSION),
                 "notes": pending.get("notes") or "",
                 "page_url": pending.get("page_url") or "",
             }
@@ -133,15 +136,16 @@ def reconcile_state() -> dict[str, Any]:
             if path is None or not path.is_file():
                 state["pending"] = None
                 changed = True
-        if changed and installer:
-            try:
-                path = Path(str(installer))
-                if path.is_file() and not _same_version(version, APP_VERSION):
-                    path.unlink()
-            except OSError:
-                pass
-    if changed:
-        save_state(state)
+        if changed and installer and not same:
+            stale_installer = Path(str(installer))
+
+    state = update_state(_reconcile)
+    if stale_installer is not None:
+        try:
+            if stale_installer.is_file():
+                stale_installer.unlink()
+        except OSError:
+            pass
     return state
 
 
@@ -152,6 +156,8 @@ def pending_update() -> Optional[dict[str, Any]]:
         return None
     installer = pending.get("installer")
     if not installer or not Path(str(installer)).is_file():
+        return None
+    if update_deferred_reason(pending.get("version")):
         return None
     if not is_newer(pending.get("version"), APP_VERSION):
         return None
@@ -481,7 +487,7 @@ def _mark_pending_applied(pending: dict[str, Any]) -> None:
     # next launch simply downloads again.
     def _remember_applied(state: dict[str, Any]) -> None:
         state["whats_new"] = {
-            "version": normalize_version(pending.get("version")),
+            "version": version_key(pending.get("version")),
             "notes": pending.get("notes") or "",
             "page_url": pending.get("page_url") or "",
         }

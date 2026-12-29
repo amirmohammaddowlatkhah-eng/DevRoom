@@ -1289,6 +1289,7 @@ class ProjectManagerWindow(QDialog):
             )
             return
         other = self._store.find_project_by_workspace(self._workspace_root)
+        old_other_path = ""
         if other is not None and other.id != project.id:
             answer = QMessageBox.question(
                 self,
@@ -1300,14 +1301,29 @@ class ProjectManagerWindow(QDialog):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
-            try:
-                self._store.update_project(other.id, workspace_path="")
-            except Exception:  # noqa: BLE001
-                logger.exception("Could not unlink previous workspace project")
+            old_other_path = other.workspace_path
+        old_project_path = project.workspace_path
+        # Link the new project first so a failure never erases the old link.
         try:
             self._store.update_project(project.id, workspace_path=str(self._workspace_root))
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Link Workspace", str(exc))
+            return
+        if old_other_path and other is not None:
+            try:
+                self._store.update_project(other.id, workspace_path="")
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not unlink previous workspace project")
+                # Roll back the new link to avoid two projects claiming it.
+                try:
+                    self._store.update_project(project.id, workspace_path=old_project_path)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Could not roll back workspace link")
+                QMessageBox.warning(
+                    self,
+                    "Link Workspace",
+                    "Could not unlink the previous project; the workspace link was left unchanged.",
+                )
 
     def _on_open_project_workspace(self) -> None:
         project = self._current_project()

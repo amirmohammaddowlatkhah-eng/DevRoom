@@ -138,6 +138,14 @@ class TerminalWidget(QWidget):
             except ValueError:
                 parts = raw.split()
             if parts:
+                # On Windows shlex(posix=False) keeps surrounding quotes in the
+                # token; strip matching quotes so quoted paths with spaces work.
+                parts = [
+                    p[1:-1]
+                    if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'")
+                    else p
+                    for p in parts
+                ]
                 script_path = Path(parts[0])
                 if not script_path.is_absolute():
                     script_path = (self._cwd / script_path).resolve()

@@ -131,10 +131,13 @@ def _should_retry_load(exc: Exception) -> bool:
         "no free port",
         "configured port",
         "no llama-server binary",
-        "unknown argument",
-        "invalid argument",
-        "unrecognized argument",
-        "failed to parse",
+        # Only deterministic launcher argument-parse errors; broad substrings
+        # like "invalid argument" also occur in runtime GPU/backend logs where
+        # the CPU/context fallback is exactly what we need.
+        "error: unknown argument",
+        "error: unrecognized argument",
+        "error: invalid argument:",
+        "unknown option:",
     )
     return not any(marker in text for marker in non_retryable)
 
@@ -289,8 +292,9 @@ class LlamaServer:
             except (TypeError, ValueError):
                 continue
             setattr(params, name, value)
-        # Full saved settings for this model always win over fresh auto-tuning.
-        apply_model_preset(params, model)
+        # Full saved settings for this model win over fresh auto-tuning, but
+        # never overwrite fields the user explicitly locked for this model.
+        apply_model_preset(params, model, skip=pinned_names)
         return params
 
     def start(

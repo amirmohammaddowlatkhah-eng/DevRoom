@@ -8,15 +8,18 @@ The policy is configured by ``shell_execution_mode``:
   anything else is denied without prompting.
 * ``deny_all`` — no shell command is allowed.
 
-"Allow always" decisions are stored per project in
-``<project root>/.devroom/shell_allowlist.json`` and reused later.
+"Allow always" decisions are stored per project outside the project folder
+(under the app's user-data directory, keyed by the project path) so the agent
+cannot edit its own approval policy through file tools or shell redirection.
 Commands themselves are never composed by string concatenation here; the
 whitelist is parsed into an argument vector for validation.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import shlex
 import threading
 from dataclasses import dataclass
@@ -24,18 +27,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.constants import AGENT_DATA_DIR
+
 logger = logging.getLogger(__name__)
 
 SHELL_MODES = ("always_ask", "whitelist_only", "deny_all")
 DEFAULT_SHELL_MODE = "always_ask"
-ALLOWLIST_DIR = ".devroom"
-ALLOWLIST_FILE = "shell_allowlist.json"
+ALLOWLIST_DIR = "shell_allowlists"
 
 _LOCK = threading.Lock()
 
 # Characters that make a command a compound shell expression.  Whitelisted
-# commands must be a single simple command with no chaining/redirection.
-_SHELL_META_CHARS = set("&|<>;()^`!\r\n\x00")
+# commands must be a single simple command with no chaining/redirection and no
+# environment-variable expansion (``%NAME%`` / ``!NAME!``).
+_SHELL_META_CHARS = set("&|<>;()^`!%\r\n\x00")
 
 # Simple read-only commands that are safe to run without prompting.
 _SIMPLE_READONLY = frozenset({
@@ -79,7 +84,10 @@ def is_whitelisted_command(command: str) -> bool:
     raw = (command or "").strip()
     if not raw:
         return False
-    if any(ch in _SHELL_META_CHARS for ch in raw):
+    # ``%CD%`` only expands to the current working directory (the project
+    # root); every other ``%VAR%`` reference must go through approval.
+    checked = re.sub(r"%cd%", "", raw, flags=re.IGNORECASE)
+    if any(ch in _SHELL_META_CHARS for ch in checked):
         return False
     try:
         argv = parse_argv(raw)
@@ -121,7 +129,12 @@ class ShellGateDecision:
 
 # ── project allowlist ────────────────────────────────────────────────────
 def _allowlist_path(project_root: Path | str) -> Path:
-    return Path(project_root) / ALLOWLIST_DIR / ALLOWLIST_FILE
+    try:
+        resolved = str(Path(project_root).resolve()).lower()
+    except OSError:
+        resolved = str(project_root).lower()
+    key = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:16]
+    return Path(AGENT_DATA_DIR) / ALLOWLIST_DIR / f"{key}.json"
 
 
 def load_project_allowlist(project_root: Path | str) -> list[str]:

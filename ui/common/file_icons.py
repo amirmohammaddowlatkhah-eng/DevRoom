@@ -239,16 +239,16 @@ def icon_name_for_path(path: PathLike, *, is_dir: bool = False,
     return _EXT_ICONS.get(p.suffix.lower(), GENERIC_ICON)
 
 
-_cache: dict[tuple[str, int, str], QIcon] = {}
+_cache: dict[tuple[str, int, str, str], QIcon] = {}
 
 
-def _theme_key() -> str:
+def _theme_key() -> tuple[str, str]:
     try:
-        from ui.theme_manager import active_theme
+        from ui.theme_manager import active_colors, active_theme
 
-        return active_theme()
+        return active_theme(), str(active_colors().get("accent", ""))
     except Exception:  # noqa: BLE001
-        return "dark"
+        return "dark", ""
 
 
 def file_icon(path: PathLike, size: int = 16, *, is_dir: bool = False,

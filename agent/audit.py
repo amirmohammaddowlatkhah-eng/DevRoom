@@ -16,10 +16,26 @@ from pathlib import Path
 from typing import Any
 
 from app.constants import LOGS_DIR
+from errors.logger import redact_secrets
 
 logger = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 _SECRET_KEYS = re.compile(r"(password|passwd|secret|token|api[_-]?key|authorization)", re.I)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(authorization)\b(\s*[:=]\s*)(?:(?:bearer|basic|token|digest)\s+)?([^\s\"';]+)"
+)
+
+
+def _redact_text(value: Any) -> str:
+    """Mask secrets embedded in a free-form string (e.g. a shell command)."""
+    try:
+        text = redact_secrets(str(value))
+        text = _AUTH_HEADER_RE.sub(r"\1\2***", text)
+    except Exception:  # noqa: BLE001 — redaction must never fail a caller
+        text = str(value)
+    if len(text) > 500:
+        text = text[:500] + "…"
+    return text
 
 
 def audit_log_path() -> Path:
@@ -43,10 +59,7 @@ def _redact(value: Any, depth: int = 0) -> Any:
     if isinstance(value, (list, tuple)):
         return [_redact(v, depth + 1) for v in value[:40]]
     if isinstance(value, str):
-        text = value
-        if len(text) > 500:
-            text = text[:500] + "…"
-        return text
+        return _redact_text(value)
     return value
 
 
@@ -97,7 +110,7 @@ def record_shell_decision(
         "ts": datetime.now(timezone.utc).isoformat(),
         "type": "shell_decision",
         "tool": "run_command",
-        "command": str(command or ""),
+        "command": _redact_text(command or ""),
         "cwd": str(cwd or ""),
         "project_root": str(project_root or ""),
         "mode": str(mode or ""),

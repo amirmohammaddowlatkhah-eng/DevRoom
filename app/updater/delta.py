@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from app.updater.versioning import normalize_version
+from app.updater.versioning import version_key
 
 CHUNK = 256 * 1024
 _SKIP_PARTS = {".git", "__pycache__", ".pytest_cache", ".ruff_cache", "node_modules"}
@@ -87,8 +87,8 @@ def create_delta_patch(
             zf.write(new_base / rel, arcname=f"files/{rel}")
         manifest = {
             "format": 1,
-            "from_version": normalize_version(from_version) or str(from_version or ""),
-            "to_version": normalize_version(to_version) or str(to_version or ""),
+            "from_version": version_key(from_version) or str(from_version or ""),
+            "to_version": version_key(to_version) or str(to_version or ""),
             **diff,
             "hashes": {rel: new_manifest[rel] for rel in sorted(set(diff["added"] + diff["changed"]))},
             "removed": [
@@ -139,8 +139,14 @@ def apply_delta_patch(
     target = Path(target_dir).resolve()
     manifest = read_delta_manifest(patch_zip)
     to_version = str(manifest.get("to_version") or "")
-    if expected_to_version and to_version:
-        if normalize_version(to_version) != normalize_version(expected_to_version):
+    if expected_to_version:
+        if not to_version:
+            raise ValueError(
+                f"Delta patch has no target version; expected v{expected_to_version}."
+            )
+        wanted = version_key(expected_to_version) or str(expected_to_version).strip().lstrip("vV")
+        actual = version_key(to_version) or to_version.strip().lstrip("vV")
+        if actual != wanted:
             raise ValueError(
                 f"Delta patch targets v{to_version}, expected v{expected_to_version}."
             )

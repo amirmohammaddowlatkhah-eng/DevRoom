@@ -183,7 +183,7 @@ class _InlineEditWorker(QThread):
                 prose = _CODE_FENCE_RE.sub("", reply).strip()
             else:
                 # Handle unclosed ```python fence when output hits token limit
-                unclosed = re.search(r"```(?:python|py)?\n(.*)", reply, re.DOTALL)
+                unclosed = re.search(r"```(?:python|py)?[ \t]*\r?\n(.*)", reply, re.DOTALL)
                 if unclosed:
                     code = unclosed.group(1).strip("\r\n")
                     prose = reply[:unclosed.start()].strip()
@@ -233,6 +233,8 @@ class _InlineAIPopup(QFrame):
         self._worker: Optional[_InlineEditWorker] = None
         self._sel_start = 0
         self._sel_end = 0
+        self._sel_text = ""
+        self._request_gen = 0
         self._proposed_code = ""
         self._last_prose = ""
         self._last_instruction = ""
@@ -375,9 +377,11 @@ class _InlineAIPopup(QFrame):
         self._client = client
 
     def open_at_selection(self) -> None:
+        self._retire_worker()
         cursor = self._editor.textCursor()
         self._sel_start = cursor.selectionStart()
         self._sel_end = cursor.selectionEnd()
+        self._sel_text = self._editor.toPlainText()[self._sel_start:self._sel_end]
         self._proposed_code = ""
         self._last_prose = ""
         self._last_instruction = ""
@@ -402,7 +406,16 @@ class _InlineAIPopup(QFrame):
         self.raise_()
         self.prompt_input.setFocus()
 
+    def _retire_worker(self) -> None:
+        """Invalidate any in-flight request and detach its worker safely."""
+        self._request_gen += 1
+        worker = self._worker
+        self._worker = None
+        if worker is not None and worker.isRunning():
+            _retire_thread(worker)
+
     def close_popup(self) -> None:
+        self._retire_worker()
         self.hide()
         self._editor.setFocus()
 
@@ -433,6 +446,8 @@ class _InlineAIPopup(QFrame):
             self.answer_label.show()
             self.adjustSize()
             return
+        if self._worker is not None and self._worker.isRunning():
+            return
 
         self.run_btn.setEnabled(False)
         self.continue_btn.setEnabled(False)
@@ -442,8 +457,10 @@ class _InlineAIPopup(QFrame):
 
         full_text = self._editor.toPlainText()
         selected = full_text[self._sel_start:self._sel_end]
+        self._request_gen += 1
+        gen = self._request_gen
 
-        self._worker = _InlineEditWorker(
+        worker = _InlineEditWorker(
             self._client,
             self._last_instruction,
             selected,
@@ -451,13 +468,21 @@ class _InlineAIPopup(QFrame):
             partial_so_far=partial_so_far,
             parent=self,
         )
-        self._worker.finished_ok.connect(
-            lambda code, prose, trunc, prev_code=self._proposed_code, prev_prose=self._last_prose: (
-                self._on_result(code, prose, trunc, prev_code, prev_prose)
-            )
-        )
-        self._worker.failed.connect(self._on_error)
-        self._worker.start()
+        self._worker = worker
+
+        def _ok(code, prose, trunc, prev_code=self._proposed_code, prev_prose=self._last_prose):
+            if gen != self._request_gen:
+                return
+            self._on_result(code, prose, trunc, prev_code, prev_prose)
+
+        def _err(err):
+            if gen != self._request_gen:
+                return
+            self._on_error(err)
+
+        worker.finished_ok.connect(_ok)
+        worker.failed.connect(_err)
+        worker.start()
 
     def _on_result(
         self,
@@ -516,6 +541,14 @@ class _InlineAIPopup(QFrame):
 
     def _on_accept(self) -> None:
         if not self._proposed_code:
+            return
+        current_text = self._editor.toPlainText()
+        if current_text[self._sel_start:self._sel_end] != self._sel_text:
+            self.answer_label.setText(
+                "The document changed since this edit was generated. Re-run the AI edit."
+            )
+            self.answer_label.show()
+            self.adjustSize()
             return
         cursor = self._editor.textCursor()
         cursor.beginEditBlock()

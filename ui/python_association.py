@@ -64,8 +64,8 @@ def maybe_suggest_python_association(parent: Optional[QWidget], file_path) -> No
     box.setInformativeText(
         f"Would you like to use {APP_NAME} to open Python files?\n\n"
         "Choose \"Always use DevRoom\" to make DevRoom the default app for "
-        ".py, .pyw and .pyi files. Python files will then display the "
-        f"{APP_NAME} icon in Windows Explorer.\n\n"
+        ".py, .pyw and .pyi files. Python files will keep the standard "
+        "Python file icon in Windows Explorer.\n\n"
         "You can change this later in Windows Settings > Apps > Default apps."
     )
     once_btn = box.addButton("Open Once", QMessageBox.ButtonRole.AcceptRole)

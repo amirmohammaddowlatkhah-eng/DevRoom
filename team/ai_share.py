@@ -210,10 +210,16 @@ class TeamAIShareService:
         if state.mode == TeamConnectionMode.CLIENT:
             if action != "state":
                 return
+            host_id = str(getattr(state.session, "host_id", "") or "")
+            if host_id and env.sender_id != host_id:
+                return
             raw = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
-            clean = {
-                key: max(0, int(raw.get(key) or 0)) for key in ("waiting", "running", "total")
-            }
+            try:
+                clean = {
+                    key: max(0, int(raw.get(key) or 0)) for key in ("waiting", "running", "total")
+                }
+            except (TypeError, ValueError):
+                return
             with self._lock:
                 self._remote_queue_stats = clean
             try:
@@ -395,6 +401,10 @@ class TeamAIShareService:
         if state.mode != TeamConnectionMode.CLIENT or not state.is_active:
             return
         if env.sender_id == state.local_member_id:
+            return
+        host_id = str(getattr(state.session, "host_id", "") or "")
+        if host_id and env.sender_id != host_id:
+            # Only the session host may publish or revoke the shared AI endpoint.
             return
         payload = env.payload if isinstance(env.payload, dict) else {}
         action = str(payload.get("action") or "")

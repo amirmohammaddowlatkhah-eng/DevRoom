@@ -4,8 +4,8 @@ Windows Explorer integration for DevRoom.
 Running DevRoom (from source or as the built ``DevRoom.exe``) simply *offers*
 it in the Windows "Open with" list for Python source files (.py, .pyw, .pyi):
 
-  * ProgID ``DevRoom.PythonFile`` with DevRoom's own icon (``DefaultIcon``)
-    and ``shell\\open\\command`` pointing at DevRoom.
+  * ProgID ``DevRoom.PythonFile`` with the standard Python file icon
+    (``DefaultIcon``) and ``shell\\open\\command`` pointing at DevRoom.
   * ``Applications\\DevRoom.exe`` entry so DevRoom shows up in "Open with"
     with its proper name and icon.
   * Extension ``OpenWithProgids`` / ``OpenWithList`` entries so the user can
@@ -16,7 +16,8 @@ Explorer's ``UserChoice``.  Only when the user explicitly chooses
 "Always use DevRoom" in the Python file association prompt does
 :func:`set_as_default` set the extension default to ``DevRoom.PythonFile``,
 clear the blocking ``UserChoice`` and notify the shell
-(``SHCNE_ASSOCCHANGED``) so Python files switch to DevRoom's icon.
+(``SHCNE_ASSOCCHANGED``) so Python files open with DevRoom while keeping the
+original Python file icon.
 
 Only per-user registry keys (HKCU) are touched; no administrator rights are
 required.  The previous default handler is backed up (once) so that
@@ -77,6 +78,164 @@ def _association_icon_path() -> str:
 def _icon_value() -> str:
     """Return a registry ``DefaultIcon`` value pointing at DevRoom's logo."""
     return f'"{_association_icon_path()}",0'
+
+
+def _get_value_from(
+    root: "object", subkey: str, name: str | None = None
+) -> str | None:
+    """Read a string value from an explicit HKCU/HKLM registry root."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as key:
+            value, _value_type = winreg.QueryValueEx(key, name or "")
+            return value if isinstance(value, str) else str(value)
+    except (FileNotFoundError, OSError):
+        return None
+
+
+def _icon_value_exists(value: str | None) -> bool:
+    """True when a ``DefaultIcon`` value points at an existing file."""
+    if not value:
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        path = text[1:end] if end > 0 else text[1:]
+    else:
+        path = text.rsplit(",", 1)[0].strip()
+    path = os.path.expandvars(path)
+    return bool(path) and Path(path).exists()
+
+
+def _progid_icon(progid: str) -> str | None:
+    """Resolve the ``DefaultIcon`` value of a file-type ProgID."""
+    import winreg
+
+    if not progid or _is_devroom_progid(progid):
+        return None
+    for root, classes in (
+        (winreg.HKEY_CURRENT_USER, _CLASSES_ROOT),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Classes"),
+    ):
+        value = _get_value_from(root, f"{classes}\\{progid}\\DefaultIcon")
+        if value:
+            return value.strip()
+    return None
+
+
+def _python_exe_icon() -> str | None:
+    """Find the icon of an installed Python executable / launcher."""
+    import shutil
+
+    candidates: list[str] = []
+    # Running from source: sys.executable is the real Python interpreter.
+    if not getattr(sys, "frozen", False):
+        candidates.append(sys.executable)
+    for name in ("python.exe", "pythonw.exe", "py.exe"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    if _is_windows():
+        candidates.append(os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "py.exe"))
+
+    # Python installer registry entries (HKLM/HKCU, both registry views).
+    try:
+        import winreg
+
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for sub in (r"SOFTWARE\Python\PythonCore", r"SOFTWARE\WOW6432Node\Python\PythonCore"):
+                try:
+                    with winreg.OpenKey(root, sub, 0, winreg.KEY_READ) as core:
+                        index = 0
+                        while True:
+                            try:
+                                version = winreg.EnumKey(core, index)
+                            except OSError:
+                                break
+                            index += 1
+                            install = f"{sub}\\{version}\\InstallPath"
+                            for value_name in ("ExecutablePath", "WindowedExecutablePath", None):
+                                try:
+                                    with winreg.OpenKey(root, install, 0, winreg.KEY_READ) as key:
+                                        exe, _kind = winreg.QueryValueEx(key, value_name or "")
+                                        if isinstance(exe, str) and exe:
+                                            candidates.append(exe)
+                                except (FileNotFoundError, OSError):
+                                    pass
+                except (FileNotFoundError, OSError):
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            path = Path(candidate)
+            key = str(path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if path.exists() and path.is_file():
+                return str(path)
+        except OSError:
+            continue
+    return None
+
+
+def _python_file_icon_value() -> str:
+    """Return a ``DefaultIcon`` value for the original Python file icon.
+
+    Python files should keep the familiar Python logo even when DevRoom is the
+    default application that opens them.  The icon is resolved from the
+    standard Python ProgIDs, the previously associated handler, an installed
+    Python executable, or the bundled fallback icon.
+    """
+    # 1) Standard Python ProgIDs written by the official Python installers.
+    for progid in ("Python.File", "Python.NoConFile"):
+        value = _progid_icon(progid)
+        if value and _icon_value_exists(value):
+            return value
+
+    # 2) Existing/previously recorded default handler for .py (if not DevRoom).
+    candidates: list[str] = []
+    try:
+        import winreg
+
+        choice = _get_value(_FILE_EXTS_ROOT, r".py\UserChoice", "ProgId")
+        if choice:
+            candidates.append(choice)
+        for root, classes in (
+            (winreg.HKEY_CURRENT_USER, _CLASSES_ROOT),
+            (winreg.HKEY_LOCAL_MACHINE, r"Software\Classes"),
+        ):
+            current = _get_value_from(root, f"{classes}\\.py")
+            if current:
+                candidates.append(current)
+    except Exception:  # noqa: BLE001
+        pass
+    backup = _get_backup(".py")
+    if backup and backup != _NO_BACKUP:
+        candidates.append(backup)
+
+    for progid in candidates:
+        value = _progid_icon(progid)
+        if value and _icon_value_exists(value):
+            return value
+
+    # 3) Icon of an installed Python interpreter / launcher.
+    exe = _python_exe_icon()
+    if exe:
+        return f'"{exe}",0'
+
+    # 4) Bundled Python file icon (never DevRoom's own app logo).
+    for name in ("python-file.ico", "file-py.ico"):
+        fallback = Path(__file__).resolve().parent.parent / "assets" / "icons" / name
+        if fallback.exists():
+            return f'"{fallback}",0'
+    return _icon_value()
 
 
 # ── Low-level HKCU helpers ────────────────────────────────────────────────────
@@ -290,19 +449,21 @@ def _register_app_entries() -> None:
     """Create the ProgID and "Open with" application entries (no default change)."""
     launch = _devroom_launch_command()
     open_command = f'{launch} "%1"'
-    icon = _icon_value()
+    app_icon = _icon_value()
+    python_icon = _python_file_icon_value()
+    icon_changed = _get_value(_CLASSES_ROOT, f"{PROGID}\\DefaultIcon") != python_icon
 
-    # 1) ProgID: file type name, icon and open verb.
+    # 1) ProgID: file type name, original Python icon and open verb.
     _set_value(_CLASSES_ROOT, PROGID, None, "Python File")
     _set_value(_CLASSES_ROOT, PROGID, "FriendlyTypeName", "Python File")
-    _set_value(_CLASSES_ROOT, f"{PROGID}\\DefaultIcon", None, icon)
+    _set_value(_CLASSES_ROOT, f"{PROGID}\\DefaultIcon", None, python_icon)
     _set_value(_CLASSES_ROOT, f"{PROGID}\\shell\\open\\command", None, open_command)
 
     # 2) Application registration ("Open with" entry with DevRoom's icon).
     app_key = f"Applications\\{APP_EXE}"
     _set_value(_CLASSES_ROOT, app_key, "FriendlyAppName", APP_NAME)
     _set_value(_CLASSES_ROOT, app_key, "ApplicationCompany", APP_NAME)
-    _set_value(_CLASSES_ROOT, f"{app_key}\\DefaultIcon", None, icon)
+    _set_value(_CLASSES_ROOT, f"{app_key}\\DefaultIcon", None, app_icon)
     _set_value(_CLASSES_ROOT, f"{app_key}\\shell\\open\\command", None, open_command)
 
     # 3) Per-extension Open-with registration (never touches the default).
@@ -314,6 +475,11 @@ def _register_app_entries() -> None:
         _delete_value(_FILE_EXTS_ROOT, f"{ext}\\OpenWithProgids", APP_EXE)
         _set_value(_FILE_EXTS_ROOT, f"{ext}\\OpenWithProgids", PROGID, "")
         _ensure_open_with_list(ext)
+
+    # If an older build had registered DevRoom's logo as the Python file icon,
+    # refresh Explorer's icon cache now that the ProgID uses the Python icon.
+    if icon_changed:
+        _notify_association_changed()
 
 
 def register_open_with() -> bool:

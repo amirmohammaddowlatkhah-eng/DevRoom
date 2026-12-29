@@ -665,13 +665,13 @@ def test_updater_checker_channel_selects_release(monkeypatch):
     assert res.status == "latest" and sess.urls[0].endswith("/latest")
 
     # Beta channel reads the releases list and picks the newest non-draft (even pre-release).
-    sess = _Session(_Resp(200, [_release("v0.0.8-beta", prerelease=True), _release("v0.0.5")]))
+    sess = _Session(_Resp(200, [_release("v0.0.9-beta", prerelease=True), _release("v0.0.5")]))
     monkeypatch.setattr(checker, "_session", lambda: sess)
     res = checker.fetch_latest_release(channel="beta")
     assert res.status in ("update", "latest", "error")
     assert not sess.urls[0].endswith("/latest")
     if res.release is not None:
-        assert res.release.version == "0.0.8-beta" or "0.0.8" in res.release.version
+        assert res.release.version == "0.0.9-beta" or "0.0.9" in res.release.version
 
     # Stable still ignores prerelease flagged releases from /latest.
     sess = _Session(_Resp(200, _release("v0.0.5", prerelease=True)))

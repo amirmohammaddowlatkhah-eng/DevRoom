@@ -17,7 +17,12 @@ from app.version import (
     GITHUB_OWNER,
     GITHUB_REPO,
 )
-from app.updater.versioning import is_newer, normalize_version, version_key
+from app.updater.versioning import (
+    is_newer,
+    normalize_version,
+    parse_version,
+    version_key,
+)
 
 log = logging.getLogger("devroom.updater")
 
@@ -61,6 +66,26 @@ class CheckResponse:
     etag: Optional[str] = None
     http_status: Optional[int] = None
     error: str = ""
+
+
+def _select_newest_candidate(candidates: list[dict]) -> Optional[dict]:
+    """Pick the highest non-draft release from GitHub's ``/releases`` list.
+
+    GitHub orders releases by creation time, not by version, so a stable
+    release created after a newer beta would otherwise hide that beta.
+    """
+    best: Optional[dict] = None
+    best_key: Optional[tuple] = None
+    for item in candidates:
+        parsed = parse_version(item.get("tag_name"))
+        if parsed is None:
+            continue
+        numbers, prerelease = parsed
+        rank = (numbers, 0 if prerelease else 1)
+        # On equal version/rank keep the first (most recently created) entry.
+        if best_key is None or rank > best_key:
+            best, best_key = item, rank
+    return best if best is not None else (candidates[0] if candidates else None)
 
 
 def _session():
@@ -150,7 +175,7 @@ def fetch_latest_release(
                 item for item in raw
                 if isinstance(item, dict) and not item.get("draft")
             ]
-            data = candidates[0] if candidates else None
+            data = _select_newest_candidate(candidates)
         elif isinstance(raw, dict):
             data = raw
         if data is None:
@@ -182,8 +207,8 @@ def fetch_latest_release(
         return CheckResponse(status="latest", etag=new_etag, http_status=200)
 
     tag = str(data.get("tag_name") or "").strip()
-    # Keep the pre-release tag for identity/comparison: v0.0.8-beta is not
-    # the same release as v0.0.8 (the latter is still offered as an upgrade).
+    # Keep the pre-release tag for identity/comparison: v0.0.9-beta is not
+    # the same release as v0.0.9 (the latter is still offered as an upgrade).
     version = version_key(tag)
     if not version or not is_newer(version, APP_VERSION):
         return CheckResponse(status="latest", etag=new_etag, http_status=200)

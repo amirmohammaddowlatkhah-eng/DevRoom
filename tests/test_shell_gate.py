@@ -85,6 +85,7 @@ def test_readonly_commands_are_whitelisted(command):
         "ls; whoami",
         "echo `whoami`",
         "echo %CD% && calc",
+        r"type %USERPROFILE%\.ssh\id_rsa",
     ],
 )
 def test_non_readonly_or_compound_commands_are_not_whitelisted(command):
@@ -93,6 +94,40 @@ def test_non_readonly_or_compound_commands_are_not_whitelisted(command):
 
 def test_parse_argv_never_executes_and_strips_quotes():
     assert shell_gate.parse_argv('echo "hello world"') == ["echo", "hello world"]
+
+
+def test_env_expansion_outside_project_is_blocked_for_shell_tools(tmp_path, monkeypatch):
+    from agent.tools import shell_tools
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    outside = tmp_path / "outside-secret"
+    outside.mkdir()
+    monkeypatch.setenv("DEVROOM_TEST_OUTSIDE", str(outside))
+    assert shell_gate.is_whitelisted_command("type %DEVROOM_TEST_OUTSIDE%\\secret.txt") is False
+    bad = shell_tools._outside_command_reference("type %DEVROOM_TEST_OUTSIDE%\\secret.txt", project)
+    assert bad == "%DEVROOM_TEST_OUTSIDE%"
+    # Expansion that stays inside the project is still allowed.
+    monkeypatch.setenv("DEVROOM_TEST_INSIDE", str(project / "docs"))
+    assert shell_tools._outside_command_reference("type %DEVROOM_TEST_INSIDE%\\a.txt", project) is None
+
+
+def test_audit_redacts_secrets_embedded_in_commands(tmp_path, monkeypatch):
+    from agent import audit
+
+    log_file = tmp_path / "audit.jsonl"
+    monkeypatch.setenv("DEVROOM_AGENT_AUDIT_FILE", str(log_file))
+    audit.record_shell_decision(
+        'curl -H "Authorization: Basic dXNlcjpwYXNz" "https://x" && set API_KEY=sk-supersecret123',
+        decision="once",
+    )
+    audit.record_tool_audit("run_command", {"command": "curl -H 'Authorization: Bearer abc12345'"})
+    raw = log_file.read_text(encoding="utf-8")
+    assert "dXNlcjpwYXNz" not in raw
+    assert "sk-supersecret123" not in raw
+    assert "abc12345" not in raw
+    saved = [json.loads(line) for line in raw.splitlines()]
+    assert saved[0]["command"].startswith("curl ")
 
 
 # ── policy modes ─────────────────────────────────────────────────────────
@@ -120,7 +155,8 @@ def test_gate_modes(tmp_path):
     assert shell_gate.normalize_shell_mode("bogus") == "always_ask"
 
 
-def test_allowlist_is_saved_per_project(tmp_path):
+def test_allowlist_is_saved_per_project(tmp_path, monkeypatch):
+    monkeypatch.setattr(shell_gate, "AGENT_DATA_DIR", tmp_path / "agentdata")
     project = tmp_path / "proj"
     project.mkdir()
     other = tmp_path / "other"
@@ -134,8 +170,11 @@ def test_allowlist_is_saved_per_project(tmp_path):
     assert shell_gate.load_project_allowlist(project) == [command]
     assert shell_gate.is_command_allowed_for_project(project, command) is True
     assert shell_gate.is_command_allowed_for_project(other, command) is False
-    saved = project / ".devroom" / "shell_allowlist.json"
+    saved = shell_gate._allowlist_path(project)
     assert saved.is_file()
+    assert (tmp_path / "agentdata") in saved.parents
+    assert project not in saved.parents
+    assert not (project / ".devroom").exists()
     assert command in json.loads(saved.read_text(encoding="utf-8"))["commands"]
 
     # Allowlisted commands bypass the prompt and whitelist_only mode.

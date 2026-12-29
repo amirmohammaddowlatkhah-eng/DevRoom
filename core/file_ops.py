@@ -81,11 +81,44 @@ def _backup_root_for_today() -> Path:
 
 
 def _backup_path_for(original: Path) -> Path:
-    """Compute the backup destination for a file."""
+    """Compute a unique backup destination for a file."""
     root = _backup_root_for_today()
     safe_name = original.name
     stamp = datetime.now().strftime("%H%M%S")
-    return root / f"{stamp}_{abs(hash(str(original.resolve()))) % 10**8}_{safe_name}"
+    base = root / f"{stamp}_{abs(hash(str(original.resolve()))) % 10**8}_{safe_name}"
+    dest = base
+    counter = 1
+    # Multiple edits to the same file within one second must not overwrite
+    # the earlier backup (that would lose the pre-edit version).
+    while dest.exists():
+        dest = base.with_name(f"{base.stem}_{counter}{base.suffix}")
+        counter += 1
+    return dest
+
+
+def _backup_directory(directory: Path) -> Path | None:
+    """Archive a directory into the backup store so folder deletes are recoverable."""
+    if not get_config().get_bool("backups_enabled", True):
+        return None
+    try:
+        if not directory.exists() or not directory.is_dir():
+            return None
+        root = _backup_root_for_today()
+        root.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%H%M%S")
+        base = root / f"{stamp}_{abs(hash(str(directory.resolve()))) % 10**8}_{directory.name}"
+        dest = base.with_suffix(".zip")
+        counter = 1
+        while dest.exists():
+            dest = base.with_name(f"{base.name}_{counter}").with_suffix(".zip")
+            counter += 1
+        archive_base = dest.with_suffix("")
+        created = shutil.make_archive(str(archive_base), "zip", root_dir=str(directory))
+        _maybe_prune_backups()
+        return Path(created)
+    except Exception:  # noqa: BLE001
+        logger.exception("Backup failed for directory %s", directory)
+        return None
 
 
 def backup_file(path: Path) -> Path | None:
@@ -242,7 +275,7 @@ def write_file(path: Path | str, content: str) -> bool:
 
 
 def delete_file(path: Path | str) -> bool:
-    """Delete a file or directory (with backup for files)."""
+    """Delete a file or directory (with a backup taken first)."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(str(p))
@@ -251,6 +284,7 @@ def delete_file(path: Path | str) -> bool:
         backup_file(p)
         p.unlink()
     else:
+        _backup_directory(p)
         shutil.rmtree(p)
     get_bus().publish(EventTopic.FILE_DELETED, {"path": str(p)}, source="file_ops")
     logger.info("Deleted path: %s", p)
@@ -262,17 +296,31 @@ def move_path(src: Path | str, dst: Path | str) -> bool:
     s, d = Path(src), Path(dst)
     if not s.exists():
         raise FileNotFoundError(str(s))
-    _record_agent_change("record_moved", s, d)
-    if s.is_file():
+    if s.resolve() == d.resolve():
+        raise ValueError(f"Source and destination are the same path: {s}")
+    # When the destination is an existing directory the item lands *inside* it.
+    target = d / s.name if d.is_dir() else d
+    if s.is_dir() and s.resolve() in target.resolve().parents:
+        raise ValueError(f"Cannot move a directory inside itself: {s} -> {target}")
+    if target.exists():
+        if target.is_dir():
+            raise FileExistsError(f"Destination already exists: {target}")
+        # Keep the overwritten file recoverable (undo restores the snapshot).
+        _record_agent_change("record_update", target)
+        backup_file(target)
+    elif s.is_file():
         backup_file(s)
+    if target.resolve() == s.resolve():
+        raise ValueError(f"Source and destination are the same path: {s}")
+    _record_agent_change("record_moved", s, target)
     d.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(s), str(d))
     get_bus().publish(
         EventTopic.FILE_MODIFIED,
-        {"path": str(d), "moved_from": str(s)},
+        {"path": str(target), "moved_from": str(s)},
         source="file_ops",
     )
-    logger.info("Moved %s → %s", s, d)
+    logger.info("Moved %s → %s", s, target)
     return True
 
 
@@ -281,7 +329,15 @@ def copy_path(src: Path | str, dst: Path | str) -> bool:
     s, d = Path(src), Path(dst)
     if not s.exists():
         raise FileNotFoundError(str(s))
-    _record_agent_change("record_created", d, is_dir=s.is_dir())
+    if s.resolve() == d.resolve():
+        raise ValueError(f"Source and destination are the same path: {s}")
+    if d.exists():
+        # Overwriting/merging into an existing path: snapshot it for undo first.
+        _record_agent_change("record_update", d)
+        if d.is_file():
+            backup_file(d)
+    else:
+        _record_agent_change("record_created", d, is_dir=s.is_dir())
     if s.is_dir():
         shutil.copytree(s, d, dirs_exist_ok=True)
     else:

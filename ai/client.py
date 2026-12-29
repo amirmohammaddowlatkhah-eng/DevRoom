@@ -227,15 +227,18 @@ class LlamaClient:
             self._context_size_cache = 0
         if self._context_size_cache > 0:
             return self._context_size_cache
-        try:
-            r = requests.get(
-                f"{self.base_url}/props", headers=self._auth_headers(), timeout=timeout
-            )
-            if r.status_code >= 400:
-                return 0
-            data = r.json()
-        except (requests.RequestException, ValueError):
-            return 0
+        data = None
+        for url in self._props_urls():
+            try:
+                r = requests.get(url, headers=self._auth_headers(), timeout=timeout)
+                if r.status_code >= 400:
+                    continue
+                payload = r.json()
+            except (requests.RequestException, ValueError):
+                continue
+            if isinstance(payload, dict) and payload:
+                data = payload
+                break
         if not isinstance(data, dict):
             return 0
 
@@ -260,6 +263,41 @@ class LlamaClient:
                 self._context_size_cache = value
                 return value
         return 0
+
+    def _props_urls(self) -> list[str]:
+        """Candidate ``/props`` URLs, preferring the configured path prefix.
+
+        llama-server serves ``/props`` at the server root even when the
+        OpenAI-compatible API is addressed under ``/v1``.
+        """
+        base = normalize_server_url(self.base_url)
+        if not base:
+            return []
+        try:
+            parts = urlsplit(base)
+        except ValueError:
+            return [f"{base}/props"]
+        path = parts.path.rstrip("/")
+        if path.lower().endswith("/chat/completions"):
+            path = path[: -len("/chat/completions")]
+        segments = [seg for seg in path.split("/") if seg]
+        version_idx = next(
+            (i for i, seg in enumerate(segments) if seg.lower().startswith("v1")),
+            None,
+        )
+        prefix = "/" + "/".join(segments[:version_idx]) if version_idx else ""
+        urls: list[str] = []
+        if prefix:
+            urls.append(
+                urlunsplit((parts.scheme, parts.netloc, prefix.rstrip("/") + "/props", "", ""))
+            )
+        origin = urlunsplit((parts.scheme, parts.netloc, "", "", "")).rstrip("/")
+        root_url = origin + "/props"
+        if root_url not in urls:
+            urls.append(root_url)
+        if not urls:
+            urls.append(f"{base}/props")
+        return urls
 
     # ── models ───────────────────────────────────────────────────────────
     def list_models(self) -> list[dict]:

@@ -34,8 +34,8 @@ ICONS_DIR = PROJECT_ROOT / "assets" / "icons"
 # Kept for backwards compatibility with the original blank-icon placeholder.
 DEFAULT_COLOR = "#cad3f5"
 
-# Registry entries: (weakref to owner/action, applier callable)
-_THEMED_TARGETS: list[tuple[weakref.ref, Callable[[], None]]] = []
+# Registry entries: (weakref to owner/action, applier callable, dedupe key)
+_THEMED_TARGETS: list[tuple[weakref.ref, Callable[[], None], Any]] = []
 
 _FALLBACK_BODY = '<circle cx="12" cy="12" r="8.5"/><path d="M12 8v8" stroke="{accent}"/>'
 
@@ -211,15 +211,23 @@ def _register_owner(owner: Any) -> Optional[weakref.ref]:
         return None
 
 
-def _append_target(ref: weakref.ref, applier: Callable[[], None]) -> None:
-    _THEMED_TARGETS.append((ref, applier))
+def _append_target(
+    ref: weakref.ref, applier: Callable[[], None], key: Any = None
+) -> None:
+    if key is not None:
+        # Re-registering the same widget (e.g. a tool row header updated on
+        # every event) replaces its old entry instead of accumulating clones.
+        _THEMED_TARGETS[:] = [
+            entry for entry in _THEMED_TARGETS if entry[2] != key
+        ]
+    _THEMED_TARGETS.append((ref, applier, key))
     if len(_THEMED_TARGETS) > 2000:
         _prune_registry()
 
 
 def _prune_registry() -> None:
     global _THEMED_TARGETS
-    _THEMED_TARGETS = [(r, fn) for (r, fn) in _THEMED_TARGETS if r() is not None]
+    _THEMED_TARGETS = [entry for entry in _THEMED_TARGETS if entry[0]() is not None]
 
 
 def set_icon(
@@ -261,7 +269,7 @@ def set_icon(
 
     _apply()
     if ref is not None:
-        _append_target(ref, _apply)
+        _append_target(ref, _apply, ("icon", id(target)))
 
 
 def set_label_icon(
@@ -285,7 +293,7 @@ def set_label_icon(
 
     _apply()
     if ref is not None:
-        _append_target(ref, _apply)
+        _append_target(ref, _apply, ("label", id(label)))
 
 
 def set_tab_icon(
@@ -298,21 +306,29 @@ def set_tab_icon(
 ) -> None:
     """Assign a themed icon to a tab of a QTabWidget."""
     ref = _register_owner(tabs)
+    try:
+        page = tabs.widget(int(index))
+    except Exception:  # noqa: BLE001
+        page = None
+    key = ("tab", id(tabs), id(page) if page is not None else int(index))
 
     def _apply() -> None:
         obj = ref() if ref is not None else None
         if obj is None:
             return
         try:
-            if 0 <= index < obj.count():
-                obj.setTabIcon(index, make_icon(name, color, size, stroke_width))
+            # Resolve by page identity so removing/reordering tabs never moves
+            # this icon onto whichever tab later occupies the old index.
+            pos = obj.indexOf(page) if page is not None else index
+            if 0 <= pos < obj.count():
+                obj.setTabIcon(pos, make_icon(name, color, size, stroke_width))
                 obj.setIconSize(QSize(int(size) + 2, int(size) + 2))
         except Exception:  # noqa: BLE001
             pass
 
     _apply()
     if ref is not None:
-        _append_target(ref, _apply)
+        _append_target(ref, _apply, key)
 
 
 def set_combo_icon(
@@ -339,7 +355,7 @@ def set_combo_icon(
 
     _apply()
     if ref is not None:
-        _append_target(ref, _apply)
+        _append_target(ref, _apply, ("combo", id(combo), int(index)))
 
 
 def register_refresher(owner: Any, callback: Callable[[Any], None]) -> None:
@@ -369,13 +385,19 @@ def refresh_themed_icons() -> None:
     _body_for.cache_clear()
     _render_icon.cache_clear()
     _render_pixmap.cache_clear()
+    try:
+        from ui.common.file_icons import clear_cache
+
+        clear_cache()
+    except Exception:  # noqa: BLE001
+        pass
     _prune_registry()
-    alive: list[tuple[weakref.ref, Callable[[], None]]] = []
-    for ref, apply in _THEMED_TARGETS:
+    alive: list[tuple[weakref.ref, Callable[[], None], Any]] = []
+    for ref, apply, key in _THEMED_TARGETS:
         obj = ref()
         if obj is None:
             continue
-        alive.append((ref, apply))
+        alive.append((ref, apply, key))
         try:
             apply()
         except RuntimeError:

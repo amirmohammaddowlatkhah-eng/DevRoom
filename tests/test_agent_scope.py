@@ -432,3 +432,58 @@ def test_registry_exposes_all_extended_tools():
         assert fn["name"] and fn["description"]
         assert isinstance(fn["parameters"], dict)
         json.dumps(item)  # schema must be JSON serialisable
+
+
+def test_move_into_existing_folder_reports_real_destination(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write(project / "a.txt", "hello")
+    (project / "dest").mkdir()
+    agent = _Agent(monkeypatch, project)
+
+    res = agent.call("move_path", src="a.txt", dst="dest")
+    assert res["ok"] is True, res
+    assert Path(res["dst"]).resolve() == (project / "dest" / "a.txt").resolve()
+    assert (project / "dest" / "a.txt").read_text(encoding="utf-8") == "hello"
+    assert not (project / "a.txt").exists()
+
+
+def test_replace_in_files_literal_backslashes_and_invalid_regex_template(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write(project / "win.txt", "path=C:\\old\\file\n")
+    _write(project / "note.txt", "value=abc\n")
+    agent = _Agent(monkeypatch, project)
+
+    res = agent.call(
+        "replace_in_files",
+        pattern="\\old\\",
+        replacement="\\new\\",
+        glob="win.txt",
+        regex=False,
+    )
+    assert res["ok"] is True, res
+    assert (project / "win.txt").read_text(encoding="utf-8") == "path=C:\\new\\file\n"
+
+    # A literal backslash-digit replacement must not be read as a backreference.
+    res = agent.call(
+        "replace_in_files",
+        pattern="C:",
+        replacement="C:\\1",
+        glob="win.txt",
+        regex=False,
+    )
+    assert res["ok"] is True, res
+    assert (project / "win.txt").read_text(encoding="utf-8") == "path=C:\\1\\new\\file\n"
+
+    # Invalid regex replacement template is rejected before writing anything.
+    before = (project / "note.txt").read_text(encoding="utf-8")
+    bad = agent.call(
+        "replace_in_files",
+        pattern="value=([a-z]+)",
+        replacement="\\9",
+        regex=True,
+        glob="note.txt",
+    )
+    assert bad["ok"] is False
+    assert (project / "note.txt").read_text(encoding="utf-8") == before
